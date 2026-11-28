@@ -14,6 +14,7 @@ import torch.distributed as dist
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.messages import StagingReq
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -2698,7 +2699,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
             page_size=64, kv_item_lens=[4096, 4096], total_kv_head_num=4, engine_rank=0
         )
         handle_staging_req(
-            [b"STAGING_REQ", str(room).encode(), b"0", b"3", b"peer"],
+            StagingReq(room=room, chunk_idx=0, num_pages=3, session_id="peer"),
             allocator,
             kv_args,
             attn_tp_size=2,
@@ -3098,7 +3099,7 @@ class TestMooncakePPStaging(unittest.TestCase):
         target = {"pp_rank": 3}
 
         handle_staging_req(
-            [b"STAGING_REQ", b"7", b"0", b"1", b"peer", b"3"],
+            StagingReq(room=7, chunk_idx=0, num_pages=1, session_id="peer", pp_rank=3),
             allocator,
             kv_args,
             attn_tp_size=16,
