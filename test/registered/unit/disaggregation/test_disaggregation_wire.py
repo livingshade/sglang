@@ -14,7 +14,12 @@ import torch.distributed as dist
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
-from sglang.srt.disaggregation.common.messages import StagingReq
+from sglang.srt.disaggregation.common.messages import (
+    LEGACY_WIRE,
+    KvStatus,
+    StagingReq,
+    WireVersion,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -29,6 +34,7 @@ from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     group_concurrent_contiguous,
 )
+from sglang.srt.disaggregation.common.wire import TransportId, WireCodec
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
@@ -43,6 +49,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     TransferInfo,
 )
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.mooncake.wire import decode_export
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import (
@@ -2658,6 +2665,7 @@ class TestStagingWatermark(unittest.TestCase):
             bootstrap_infos=[bootstrap_info],
         )
         receiver._connect_to_bootstrap_server.return_value = (sock, threading.Lock())
+        receiver.encode_to_prefill.side_effect = lambda body: body.to_zmq()
         handler = object.__new__(DecodeStagingHandler)
         handler.staging_allocator = Mock()
         handler.staging_allocator.get_watermark.return_value = (3, 0)
@@ -3080,12 +3088,165 @@ class TestHiSparseStagedSpecRelay(CustomTestCase):
         )
 
 
+class TestMooncakeWireV1(CustomTestCase):
+    """Mooncake's v1 frames carry what its frozen legacy frames carry, and a
+    prefill answers each decode rank in the version that rank spoke."""
+
+    V1 = WireVersion(ver=1, trans_ver=1)
+
+    def _manager(self):
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace(
+            kv_data_ptrs=[0x1000, 0x2000],
+            aux_data_ptrs=[0x3000],
+            aux_item_lens=[64],
+            state_data_ptrs=[[0x4000, 0x5000]],
+            state_item_lens=[[8, 16]],
+            state_dim_per_tensor=[[1, 2]],
+            state_layer_ids=[[0, 1]],
+            kv_layer_ids=[0, 1],
+            engine_rank=1,
+            kv_item_lens=[64, 64],
+            num_draft_entries=0,
+            draft_rows_dcp_collapsed=False,
+        )
+        manager.attn_tp_size = 2
+        manager.dcp_size = 1
+        manager.dcp_rank = 0
+        manager.enable_staging = False
+        manager.exchange_aux_item_lens = True
+        manager.decode_enable_radix_cache = True
+        manager.local_ip = "10.0.0.2"
+        manager.rank_port = 7000
+        manager.get_session_id = lambda: "10.0.0.2:16000"
+        manager.wire_codec = WireCodec(
+            transport=TransportId.MOONCAKE,
+            versions=MooncakeKVManager.supported_versions,
+            bodies=MooncakeKVManager.wire_bodies,
+        )
+        return manager
+
+    def test_registration_is_the_same_in_both_versions(self):
+        manager = self._manager()
+        infos = []
+        for version in (LEGACY_WIRE, self.V1):
+            frames = manager.build_registration_frames(version=version)
+            inbound = manager._parse_prefill_inbound(frames)
+            self.assertEqual(inbound.version, version)
+            register = inbound.body
+            infos.append(
+                KVArgsRegisterInfo.from_message(
+                    register, decode_export(inbound.blob(register.export))
+                )
+            )
+        self.assertEqual(infos[0], infos[1])
+        self.assertEqual(infos[1].mooncake_session_id, "10.0.0.2:16000")
+        self.assertEqual(infos[1].dst_aux_item_lens, [64])
+
+    def test_transfer_is_the_same_in_both_versions(self):
+        manager = self._manager()
+        fields = dict(
+            bootstrap_room=2**63 - 5,
+            required_dst_info_num=2,
+            kv_indices=np.array([3, 4, 5], dtype=np.int32),
+            aux_index=7,
+            state_indices=[[9], [1, 2]],
+            decode_prefix_len=128,
+            device_kv_indices=np.array([8], dtype=np.int32),
+        )
+        for is_dummy in (False, True):
+            with self.subTest(is_dummy=is_dummy):
+                legacy, v1 = (
+                    TransferInfo.from_message(
+                        manager._parse_prefill_inbound(
+                            manager.build_transfer_frames(
+                                version=version, is_dummy=is_dummy, **fields
+                            )
+                        ),
+                        session_id="s",
+                    )
+                    for version in (LEGACY_WIRE, self.V1)
+                )
+                for info in (legacy, v1):
+                    self.assertEqual(info.is_dummy, is_dummy)
+                    self.assertEqual(
+                        (info.room, info.endpoint, info.dst_port),
+                        (2**63 - 5, "10.0.0.2", 7000),
+                    )
+                    self.assertEqual(info.decode_prefix_len, 128)
+                self.assertEqual(
+                    legacy.dst_kv_indices.tolist(), v1.dst_kv_indices.tolist()
+                )
+                self.assertEqual(legacy.dst_aux_index, v1.dst_aux_index)
+                self.assertEqual(legacy.dst_state_indices, v1.dst_state_indices)
+                if is_dummy:
+                    self.assertIsNone(v1.dst_device_kv_indices)
+                else:
+                    self.assertEqual(v1.dst_state_indices, [[9], [1, 2]])
+                    self.assertEqual(
+                        legacy.dst_device_kv_indices.tolist(),
+                        v1.dst_device_kv_indices.tolist(),
+                    )
+
+    def test_prefill_drops_v1_frames_it_must_not_parse(self):
+        manager = self._manager()
+        frames = manager.build_registration_frames(version=self.V1)
+        corruptions = {
+            "non-zero reserved byte": lambda h: h.__setitem__(7, 1),
+            "another transport": lambda h: h.__setitem__(3, TransportId.NIXL),
+            "header Ver 0": lambda h: h.__setitem__(slice(1, 3), b"\x00\x00"),
+            "unsupported Trans Version": lambda h: h.__setitem__(4, 9),
+            "truncated body": lambda h: h.__delitem__(-1),
+        }
+        for name, corrupt in corruptions.items():
+            with self.subTest(name):
+                frame0 = bytearray(frames[0])
+                corrupt(frame0)
+                self.assertIsNone(
+                    manager._parse_prefill_inbound([bytes(frame0), *frames[1:]])
+                )
+
+    def test_prefill_answers_each_decode_rank_in_its_version(self):
+        manager = self._manager()
+        manager._peer_sessions = {}
+        manager._prefill_unique_rank = lambda: 3
+        manager._send_multipart_locked = Mock()
+        for version, port in ((self.V1, 7000), (LEGACY_WIRE, 7001)):
+            manager.rank_port = port
+            frames = manager.build_transfer_frames(
+                version=version,
+                bootstrap_room=11,
+                required_dst_info_num=1,
+                kv_indices=np.array([1], dtype=np.int32),
+                aux_index=0,
+                state_indices=None,
+                decode_prefix_len=0,
+                is_dummy=False,
+            )
+            # Neither rank registered, so prefill fails the room back to it.
+            manager._on_prefill_inbound(manager._parse_prefill_inbound(frames))
+
+        (v1_call, legacy_call) = manager._send_multipart_locked.call_args_list
+        reply = manager.wire_codec.decode(v1_call.args[1])
+        self.assertEqual(reply.version, self.V1)
+        self.assertIsInstance(reply.body, KvStatus)
+        self.assertEqual(
+            (reply.body.room, reply.body.status, reply.body.prefill_rank),
+            (11, KVPoll.Failed, 3),
+        )
+        self.assertIn("no registration", reply.body.failure_reason)
+        self.assertEqual(
+            legacy_call.args[1], [b"11", str(int(KVPoll.Failed)).encode(), b"3"]
+        )
+
+
 class TestMooncakePPStaging(unittest.TestCase):
     def test_staging_response_targets_requesting_pp_rank(self):
         sock = Mock()
         receiver = SimpleNamespace(
             chunk_staging_infos=[],
             _connect_to_bootstrap_server=Mock(return_value=(sock, threading.Lock())),
+            encode_to_prefill=lambda body: body.to_zmq(),
         )
         allocator = SimpleNamespace(
             assign=Mock(return_value=(3, 128, 0)), total_size=1 << 20

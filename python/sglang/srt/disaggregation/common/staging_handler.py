@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
@@ -622,7 +622,9 @@ class DecodeStagingHandler:
     def _send_watermark(receiver, session_id: str, watermark) -> None:
         """Send one allocator watermark to a registered prefill session."""
         wm_round, wm_tail = watermark
-        frames = Watermark(round=wm_round, tail=wm_tail, session_id=session_id).to_zmq()
+        frames = receiver.encode_to_prefill(
+            Watermark(round=wm_round, tail=wm_tail, session_id=session_id)
+        )
         for bootstrap_info in receiver.bootstrap_infos:
             try:
                 sock, lock = receiver._connect_to_bootstrap_server(bootstrap_info)
@@ -998,14 +1000,16 @@ def handle_staging_req(
 
     bootstrap_infos = room_bootstrap.get(room)
     if bootstrap_infos:
-        frames = StagingRsp(
-            room=room,
-            chunk_idx=chunk_idx,
-            offset=offset,
-            round=rnd,
-            end=end,
-            session_id=session_id,
-        ).to_zmq()
+        frames = receiver.encode_to_prefill(
+            StagingRsp(
+                room=room,
+                chunk_idx=chunk_idx,
+                offset=offset,
+                round=rnd,
+                end=end,
+                session_id=session_id,
+            )
+        )
         for bi in bootstrap_infos:
             if requester_pp_rank is not None and bi["pp_rank"] != requester_pp_rank:
                 continue
@@ -1085,6 +1089,7 @@ def prefetch_staging_reqs(
     prefetch_sockets: dict,
     requester_pp_rank: Optional[int] = None,
     upto_tokens: Optional[int] = None,
+    encode_request: Optional[Callable[..., List[bytes]]] = None,
 ) -> None:
     """Send STAGING_REQ for all chunks before the prefill forward starts.
 
@@ -1139,6 +1144,12 @@ def prefetch_staging_reqs(
                     session_id=session_id,
                     pp_rank=requester_pp_rank,
                 )
-                prefetch_sockets[ep].send_multipart(request.to_zmq())
+                prefetch_sockets[ep].send_multipart(
+                    request.to_zmq()
+                    if encode_request is None
+                    else encode_request(
+                        request, host=tinfo.endpoint, port=tinfo.dst_port
+                    )
+                )
             except Exception:
                 staging_requested.discard(stg_key)

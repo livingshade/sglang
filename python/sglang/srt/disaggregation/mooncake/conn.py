@@ -45,6 +45,7 @@ from sglang.srt.disaggregation.common.messages import (
     Transfer,
     Watermark,
     WireError,
+    WireVersion,
     int32_blob,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
@@ -67,6 +68,7 @@ from sglang.srt.disaggregation.common.utils import (
     group_concurrent_contiguous,
     run_on_device,
 )
+from sglang.srt.disaggregation.common.wire import is_v1, shared_bodies
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
@@ -89,6 +91,7 @@ from sglang.srt.disaggregation.mooncake.wire import (
     AUX_DATA_TAG,
     MooncakeExport,
     decode_export,
+    encode_export,
     encode_legacy_aux_data,
     encode_legacy_register,
     encode_legacy_transfer,
@@ -387,6 +390,8 @@ def _uses_flat_entry_layout(
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
+    supported_versions = {0: (0, 0), 1: (1, 1)}
+    wire_bodies = shared_bodies(trans_ver=1)
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -821,6 +826,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._staging_ctx.prefetch_sockets,
             requester_pp_rank=self.pp_rank,
             upto_tokens=upto_tokens,
+            encode_request=self.encode_to_decode,
         )
 
     def send_kvcache_staged(
@@ -2636,9 +2642,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ):
         na = NetworkAddress(remote, dst_port)
         aux = AuxData(room=room, buffer_index=buffer_index, aux_index=aux_index, data=0)
-        self._send_multipart_locked(
-            na.to_tcp(), encode_legacy_aux_data(aux, data), is_ipv6=na.is_ipv6
-        )
+        version = self.peer_wire_version(remote, dst_port)
+        if version.ver == 0:
+            frames = encode_legacy_aux_data(aux, data)
+        else:
+            frames = self.wire_codec.encode(aux, version=version, blobs=[data])
+        self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
     def _on_aux_data(self, inbound: Inbound) -> None:
         aux: AuxData = inbound.body
@@ -3869,12 +3878,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return
         try:
             na = NetworkAddress(notification.decode_ip, notification.decode_port)
-            # Deferred ACKs carry a rank; the feature-off wire format does not.
-            self._send_multipart_locked(
-                na.to_tcp(),
-                [ABORT_ACK_TAG, str(room).encode("ascii")],
-                is_ipv6=na.is_ipv6,
+            version = self.peer_wire_version(
+                notification.decode_ip, notification.decode_port
             )
+            if version.ver == 0:
+                # Deferred ACKs carry a rank; the feature-off legacy format does not.
+                frames = [ABORT_ACK_TAG, str(room).encode("ascii")]
+            else:
+                frames = self.wire_codec.encode(
+                    AbortAck(room=room, prefill_rank=self._prefill_unique_rank()),
+                    version=version,
+                )
+            self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
             logger.debug(
                 "Sent ABORT_ACK for room %s to %s:%s",
                 room,
@@ -3887,6 +3902,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _parse_prefill_inbound(self, msg: List[bytes]) -> Optional[Inbound]:
         """A message to this prefill rank, or None when it is to be dropped."""
         tag = msg[0]
+        if is_v1(tag):
+            return self.decode_v1(msg)
         if tag == WATERMARK_TAG:
             return Inbound(version=LEGACY_WIRE, body=Watermark.from_zmq(msg))
         if tag == STAGING_RSP_TAG:
@@ -3903,6 +3920,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[Inbound]:
         """A message to this decode rank, or None when it is to be dropped."""
         tag = msg[0]
+        if is_v1(tag):
+            return self.decode_v1(msg)
         if tag == AUX_DATA_TAG:
             return parse_legacy_aux_data(msg)
         if tag == CHUNK_READY_TAG:
@@ -4018,10 +4037,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Staging: decode replies with allocated staging offset
             handle_staging_rsp(body, self.transfer_infos)
         elif isinstance(body, AbortNotification):
+            # An ABORT can precede the decode rank's REGISTER.
+            if body.decode_ip is not None and body.decode_port is not None:
+                self.note_peer_wire_version(
+                    body.decode_ip, body.decode_port, inbound.version
+                )
             self._on_abort_notification(body)
         elif isinstance(body, Register):
+            self.note_peer_wire_version(body.host, body.port, inbound.version)
             self._on_register(inbound)
         elif isinstance(body, Transfer):
+            self.note_peer_wire_version(body.host, body.port, inbound.version)
             self._on_transfer(inbound)
         else:
             logger.error(
@@ -4262,6 +4288,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def build_receiver_registration_message(self) -> List[bytes]:
         return encode_legacy_register(*self._registration())
+
+    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+        register, export = self._registration()
+        if version.ver == 0:
+            return encode_legacy_register(register, export)
+        return self.wire_codec.encode(
+            register, version=version, blobs=[encode_export(export)]
+        )
+
+    def build_transfer_frames(self, *, version: WireVersion, **fields) -> List[bytes]:
+        transfer, blobs = self._transfer(**fields)
+        if version.ver == 0:
+            return encode_legacy_transfer(
+                transfer, blobs, session_id=self.get_session_id()
+            )
+        return self.wire_codec.encode(transfer, version=version, blobs=blobs)
 
     def _transfer(
         self,

@@ -46,19 +46,29 @@ from sglang.srt.disaggregation.common.messages import (
     ABORT_TAG,
     BOOTSTRAP_TAG,
     CHUNK_READY_TAG,
+    LEGACY_WIRE,
     AbortAck,
     AbortNotification,
     AckTarget,
     Bootstrap,
     ChunkReady,
+    Inbound,
     KvStatus,
+    WireError,
+    WireVersion,
 )
 from sglang.srt.disaggregation.common.wire import (
     LEGACY_VERSIONS,
+    MsgType,
     SupportedVersions,
+    TransportId,
+    WireCodec,
+    cap_versions,
     decode_route_versions,
     encode_route_versions,
+    is_v1,
     negotiate_versions,
+    peek_msg_type,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
@@ -300,6 +310,11 @@ class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Trans Version this transport speaks
     # under it; a transport adds Ver 1 once it gains a v1 codec.
     supported_versions: SupportedVersions = LEGACY_VERSIONS
+    # (Msg Type, Trans Version) -> body struct of each v1 message it speaks.
+    wire_bodies: Dict[Tuple[MsgType, int], type] = {}
+    # Prefill only: the version each decode rank (host, port) last spoke, which
+    # replies to it use. Created on first use.
+    _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -361,6 +376,15 @@ class CommonKVManager(BaseKVManager):
         )
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.transfer_backend = get_disagg().disaggregation_transfer_backend
+        self.supported_versions = cap_versions(
+            self.supported_versions,
+            envs.SGLANG_DISAGGREGATION_MAX_WIRE_VERSION.get(),
+        )
+        self.wire_codec = WireCodec(
+            transport=TransportId[self.transfer_backend.upper()],
+            versions=self.supported_versions,
+            bodies=self.wire_bodies,
+        )
         self.kv_layout = args.kv_layout
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
@@ -754,6 +778,46 @@ class CommonKVManager(BaseKVManager):
                 min(num_remote, num_local),
             )
 
+    def note_peer_wire_version(
+        self, host: str, port: int, version: WireVersion
+    ) -> None:
+        # Only the control thread writes, so creating the map here is safe.
+        if self._peer_wire_versions is None:
+            self._peer_wire_versions = {}
+        self._peer_wire_versions[(host, port)] = version
+
+    def peer_wire_version(self, host: str, port: int) -> WireVersion:
+        """A decode rank not heard from yet is answered in legacy frames."""
+        versions = self._peer_wire_versions
+        return (
+            LEGACY_WIRE if versions is None else versions.get((host, port), LEGACY_WIRE)
+        )
+
+    def encode_shared(self, body, *, version: WireVersion) -> List[bytes]:
+        """A shared message whose legacy frames are the same on every backend."""
+        if version.ver == 0:
+            return body.to_zmq()
+        return self.wire_codec.encode(body, version=version)
+
+    def encode_to_decode(self, body, *, host: str, port: int) -> List[bytes]:
+        return self.encode_shared(body, version=self.peer_wire_version(host, port))
+
+    def decode_v1(self, frames: List[bytes]) -> Optional[Inbound]:
+        """A v1 message, or None after logging why it is dropped."""
+        try:
+            return self.wire_codec.decode(frames)
+        except (WireError, msgspec.DecodeError) as e:
+            logger.error("Dropping a PD control message: %s", e)
+            return None
+
+    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+        """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
+        return self.build_receiver_registration_message()
+
+    def build_transfer_frames(self, *, version: WireVersion, **fields) -> List[bytes]:
+        """A TRANSFER in ``version``; legacy-only backends ignore it."""
+        return self.build_receiver_metadata_message(**fields)
+
     def build_receiver_registration_message(self) -> List[bytes]:
         raise NotImplementedError
 
@@ -884,6 +948,8 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
+        if is_v1(msg[0]):
+            return self._handle_v1_bootstrap_message(msg)
         if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
             return False
         try:
@@ -897,12 +963,33 @@ class CommonKVManager(BaseKVManager):
                 room, self.deferred_bootstrap.register(room, endpoint)
             )
             return True
+        self._fail_bootstrap_room(room)
+        return False
+
+    def _handle_v1_bootstrap_message(self, msg: List[bytes]) -> bool:
+        if peek_msg_type(msg[0]) not in (MsgType.BOOTSTRAP, MsgType.ABORT):
+            return False
+        inbound = self.decode_v1(msg)
+        if inbound is None:
+            return True
+        body = inbound.body
+        if isinstance(body, Bootstrap):
+            self.note_peer_wire_version(body.host, body.port, inbound.version)
+            self._notify_bootstrap(
+                body.room,
+                self.deferred_bootstrap.register(body.room, (body.host, body.port)),
+            )
+            return True
+        if isinstance(body, AbortNotification):
+            self._fail_bootstrap_room(body.room)
+        return False
+
+    def _fail_bootstrap_room(self, room: int) -> None:
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
         self.deferred_bootstrap.fail(room)
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
-        return False
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
@@ -931,7 +1018,18 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str],
+        version: WireVersion = LEGACY_WIRE,
     ) -> List[bytes]:
+        if version.ver > 0:
+            return self.wire_codec.encode(
+                KvStatus(
+                    room=bootstrap_room,
+                    status=int(status),
+                    prefill_rank=self._prefill_unique_rank(),
+                    failure_reason=failure_reason,
+                ),
+                version=version,
+            )
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
@@ -993,14 +1091,17 @@ class CommonKVManager(BaseKVManager):
         failure_reason: Optional[str] = None,
     ) -> None:
         """Push bootstrap readiness or transfer status to decode endpoints."""
-        if not targets:
-            return
-        parts = self._encode_kv_status_message(
-            bootstrap_room=bootstrap_room,
-            status=status,
-            failure_reason=failure_reason,
-        )
+        parts_by_version: Dict[WireVersion, List[bytes]] = {}
         for endpoint, dst_port in targets:
+            version = self.peer_wire_version(endpoint, dst_port)
+            parts = parts_by_version.get(version)
+            if parts is None:
+                parts = parts_by_version[version] = self._encode_kv_status_message(
+                    bootstrap_room=bootstrap_room,
+                    status=status,
+                    failure_reason=failure_reason,
+                    version=version,
+                )
             na = NetworkAddress(endpoint, dst_port)
             try:
                 self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
@@ -1022,17 +1123,21 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         """Notify decode that a staging chunk RDMA is complete (every chunk;
         scatter is arrival-driven)."""
-        parts = ChunkReady(
+        chunk = ChunkReady(
             room=room,
             chunk_idx=chunk_idx,
             page_start=page_start,
             num_pages=num_pages,
             writer_id=writer_id,
             prefill_rank=self._prefill_unique_rank(),
-        ).to_zmq()
+        )
         for endpoint, port in targets:
             na = NetworkAddress(endpoint, port)
-            self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+            self._send_multipart_locked(
+                na.to_tcp(),
+                self.encode_to_decode(chunk, host=endpoint, port=port),
+                is_ipv6=na.is_ipv6,
+            )
 
     def handle_chunk_ready(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != CHUNK_READY_TAG:
@@ -1244,13 +1349,14 @@ class CommonKVManager(BaseKVManager):
         """Best-effort ack that this rank's transfer for an aborted room drained."""
         try:
             na = NetworkAddress(target.ip, target.port)
+            ack = AbortAck(
+                room=room,
+                prefill_rank=self._prefill_unique_rank(),
+                generation=target.generation,
+            )
             self._send_multipart_locked(
                 na.to_tcp(),
-                AbortAck(
-                    room=room,
-                    prefill_rank=self._prefill_unique_rank(),
-                    generation=target.generation,
-                ).to_zmq(),
+                self.encode_to_decode(ack, host=target.ip, port=target.port),
                 is_ipv6=na.is_ipv6,
             )
         except Exception as e:
@@ -2791,6 +2897,8 @@ class CommonKVSender(BaseKVSender):
 
 
 class CommonKVReceiver(BaseKVReceiver):
+    # Set by init() from the /route answer.
+    prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     _lifecycle_lock = nullcontext()
@@ -2897,11 +3005,13 @@ class CommonKVReceiver(BaseKVReceiver):
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
                     sock.send_multipart(
-                        Bootstrap(
-                            room=self.bootstrap_room,
-                            host=self.kv_mgr.local_ip,
-                            port=self.kv_mgr.rank_port,
-                        ).to_zmq()
+                        self.encode_to_prefill(
+                            Bootstrap(
+                                room=self.bootstrap_room,
+                                host=self.kv_mgr.local_ip,
+                                port=self.kv_mgr.rank_port,
+                            )
+                        )
                     )
         except zmq.ZMQError:
             self.abort()
@@ -3114,6 +3224,17 @@ class CommonKVReceiver(BaseKVReceiver):
         if entries:
             logger.debug(f"Closed {len(entries)} receiver ZMQ PUSH socket(s)")
 
+    @property
+    def wire_version(self) -> WireVersion:
+        """The version negotiated with this receiver's prefill on /route."""
+        info = self.prefill_info
+        if info is None or info.wire_version is None:
+            return LEGACY_WIRE
+        return WireVersion(ver=info.wire_version, trans_ver=info.transport_version)
+
+    def encode_to_prefill(self, body) -> List[bytes]:
+        return self.kv_mgr.encode_shared(body, version=self.wire_version)
+
     @classmethod
     def _connect_to_bootstrap_server(cls, bootstrap_info: dict):
         ip_address = bootstrap_info["rank_ip"]
@@ -3128,7 +3249,7 @@ class CommonKVReceiver(BaseKVReceiver):
         if not self.bootstrap_infos:
             return True
 
-        message = self.kv_mgr.build_receiver_registration_message()
+        message = self.kv_mgr.build_registration_frames(version=self.wire_version)
         for bootstrap_info in self.bootstrap_infos:
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
@@ -3188,7 +3309,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
 
         for bootstrap_info in self.bootstrap_infos:
-            message = self.kv_mgr.build_receiver_metadata_message(
+            message = self.kv_mgr.build_transfer_frames(
+                version=self.wire_version,
                 bootstrap_room=self.bootstrap_room,
                 required_dst_info_num=self.required_dst_info_num,
                 kv_indices=kv_indices,
@@ -3319,12 +3441,14 @@ class CommonKVReceiver(BaseKVReceiver):
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
                 with lock:
                     sock.send_multipart(
-                        AbortNotification(
-                            room=self.bootstrap_room,
-                            decode_ip=self.kv_mgr.local_ip,
-                            decode_port=self.kv_mgr.rank_port,
-                            generation=self._abort_generation,
-                        ).to_zmq()
+                        self.encode_to_prefill(
+                            AbortNotification(
+                                room=self.bootstrap_room,
+                                decode_ip=self.kv_mgr.local_ip,
+                                decode_port=self.kv_mgr.rank_port,
+                                generation=self._abort_generation,
+                            )
+                        )
                     )
                 logger.debug(
                     f"Sent abort notification for room {self.bootstrap_room} "
