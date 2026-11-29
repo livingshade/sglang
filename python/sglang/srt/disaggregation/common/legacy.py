@@ -3,7 +3,7 @@
 Frozen: build and parse them byte for byte as releases before the versioned
 wire format did. Each message is a tag frame followed by one decimal ASCII
 frame per field. Backend-specific legacy frames live in each backend's own
-``wire_v0`` module.
+``wire.v0`` module.
 """
 
 from __future__ import annotations

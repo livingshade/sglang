@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.disaggregation.common import wire_v0
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.messages import (
     StagingReq,
     StagingRsp,
@@ -1146,7 +1146,7 @@ def prefetch_staging_reqs(
                     pp_rank=requester_pp_rank,
                 )
                 prefetch_sockets[ep].send_multipart(
-                    wire_v0.encode(request)
+                    legacy.encode(request)
                     if encode_request is None
                     else encode_request(
                         request, host=tinfo.endpoint, port=tinfo.dst_port

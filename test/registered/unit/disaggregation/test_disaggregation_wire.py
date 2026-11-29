@@ -14,8 +14,9 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
-from sglang.srt.disaggregation.common import wire_v0
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.header import TransportId, WireCodec
 from sglang.srt.disaggregation.common.messages import (
     LEGACY_WIRE,
     KvStatus,
@@ -39,7 +40,6 @@ from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     group_concurrent_contiguous,
 )
-from sglang.srt.disaggregation.common.wire import TransportId, WireCodec
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
@@ -54,7 +54,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     TransferInfo,
 )
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
-from sglang.srt.disaggregation.mooncake.wire_v1 import MooncakeExport, decode_export
+from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport, decode_export
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import (
@@ -2670,7 +2670,7 @@ class TestStagingWatermark(unittest.TestCase):
             bootstrap_infos=[bootstrap_info],
         )
         receiver._connect_to_bootstrap_server.return_value = (sock, threading.Lock())
-        receiver.encode_to_prefill.side_effect = wire_v0.encode
+        receiver.encode_to_prefill.side_effect = legacy.encode
         handler = object.__new__(DecodeStagingHandler)
         handler.staging_allocator = Mock()
         handler.staging_allocator.get_watermark.return_value = (3, 0)
@@ -3161,7 +3161,7 @@ class TestMooncakeWireV1(CustomTestCase):
         )
         for is_dummy in (False, True):
             with self.subTest(is_dummy=is_dummy):
-                legacy, v1 = (
+                legacy_info, v1_info = (
                     TransferInfo.from_message(
                         manager._parse_prefill_inbound(
                             manager.build_transfer_frames(
@@ -3172,7 +3172,7 @@ class TestMooncakeWireV1(CustomTestCase):
                     )
                     for version in (LEGACY_WIRE, self.V1)
                 )
-                for info in (legacy, v1):
+                for info in (legacy_info, v1_info):
                     self.assertEqual(info.is_dummy, is_dummy)
                     self.assertEqual(
                         (info.room, info.endpoint, info.dst_port),
@@ -3180,17 +3180,19 @@ class TestMooncakeWireV1(CustomTestCase):
                     )
                     self.assertEqual(info.decode_prefix_len, 128)
                 self.assertEqual(
-                    legacy.dst_kv_indices.tolist(), v1.dst_kv_indices.tolist()
+                    legacy_info.dst_kv_indices.tolist(), v1_info.dst_kv_indices.tolist()
                 )
-                self.assertEqual(legacy.dst_aux_index, v1.dst_aux_index)
-                self.assertEqual(legacy.dst_state_indices, v1.dst_state_indices)
+                self.assertEqual(legacy_info.dst_aux_index, v1_info.dst_aux_index)
+                self.assertEqual(
+                    legacy_info.dst_state_indices, v1_info.dst_state_indices
+                )
                 if is_dummy:
-                    self.assertIsNone(v1.dst_device_kv_indices)
+                    self.assertIsNone(v1_info.dst_device_kv_indices)
                 else:
-                    self.assertEqual(v1.dst_state_indices, [[9], [1, 2]])
+                    self.assertEqual(v1_info.dst_state_indices, [[9], [1, 2]])
                     self.assertEqual(
-                        legacy.dst_device_kv_indices.tolist(),
-                        v1.dst_device_kv_indices.tolist(),
+                        legacy_info.dst_device_kv_indices.tolist(),
+                        v1_info.dst_device_kv_indices.tolist(),
                     )
 
     def test_prefill_drops_v1_frames_it_must_not_parse(self):
@@ -3436,7 +3438,7 @@ class TestMooncakePPStaging(unittest.TestCase):
         receiver = SimpleNamespace(
             chunk_staging_infos=[],
             _connect_to_bootstrap_server=Mock(return_value=(sock, threading.Lock())),
-            encode_to_prefill=wire_v0.encode,
+            encode_to_prefill=legacy.encode,
         )
         allocator = SimpleNamespace(
             assign=Mock(return_value=(3, 128, 0)), total_size=1 << 20

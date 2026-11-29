@@ -37,10 +37,23 @@ from sglang.srt.disaggregation.base.conn import (
     KVTransferMetric,
     StateType,
 )
-from sglang.srt.disaggregation.common import wire_v0
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
+)
+from sglang.srt.disaggregation.common.header import (
+    MsgType,
+    TransportId,
+    WireCodec,
+    is_v1,
+    peek_msg_type,
+)
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    BOOTSTRAP_TAG,
+    CHUNK_READY_TAG,
 )
 from sglang.srt.disaggregation.common.messages import (
     LEGACY_WIRE,
@@ -61,24 +74,13 @@ from sglang.srt.disaggregation.common.messages import (
     WireError,
     WireVersion,
 )
-from sglang.srt.disaggregation.common.wire import (
+from sglang.srt.disaggregation.common.negotiation import (
     LEGACY_VERSIONS,
-    MsgType,
     SupportedVersions,
-    TransportId,
-    WireCodec,
     cap_versions,
     decode_route_versions,
     encode_route_versions,
-    is_v1,
     negotiate_versions,
-    peek_msg_type,
-)
-from sglang.srt.disaggregation.common.wire_v0 import (
-    ABORT_ACK_TAG,
-    ABORT_TAG,
-    BOOTSTRAP_TAG,
-    CHUNK_READY_TAG,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
@@ -806,7 +808,7 @@ class CommonKVManager(BaseKVManager):
     def encode_shared(self, body, *, version: WireVersion) -> List[bytes]:
         """A shared message whose legacy frames are the same on every backend."""
         if version.ver == 0:
-            return wire_v0.encode(body)
+            return legacy.encode(body)
         return self.wire_codec.encode(self._v1_body(body), version=version)
 
     def _v1_body(self, body):
@@ -1190,7 +1192,7 @@ class CommonKVManager(BaseKVManager):
     def handle_chunk_ready(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != CHUNK_READY_TAG:
             return False
-        chunk = wire_v0.parse_chunk_ready(msg)
+        chunk = legacy.parse_chunk_ready(msg)
         if chunk is not None:
             self.on_chunk_ready(chunk)
         return True
@@ -1360,7 +1362,7 @@ class CommonKVManager(BaseKVManager):
             return False
         if not self.enable_deferred_decode_kv_release:
             return True
-        ack = wire_v0.parse_abort_ack(msg)
+        ack = legacy.parse_abort_ack(msg)
         if ack is not None:
             self.on_abort_ack(ack)
         return True

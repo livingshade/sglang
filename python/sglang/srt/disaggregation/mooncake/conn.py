@@ -16,7 +16,7 @@ import torch
 from prometheus_client import Counter
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
-from sglang.srt.disaggregation.common import wire_v0 as common_v0
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
@@ -26,8 +26,12 @@ from sglang.srt.disaggregation.common.conn import (
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
 )
+from sglang.srt.disaggregation.common.header import is_v1
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+)
 from sglang.srt.disaggregation.common.messages import (
-    LEGACY_WIRE,
     AbortAck,
     AbortNotification,
     AuxData,
@@ -67,17 +71,7 @@ from sglang.srt.disaggregation.common.utils import (
     group_concurrent_contiguous,
     run_on_device,
 )
-from sglang.srt.disaggregation.common.wire import is_v1, shared_bodies
-from sglang.srt.disaggregation.common.wire_v0 import (
-    ABORT_ACK_TAG,
-    ABORT_TAG,
-    CHUNK_READY_TAG,
-    STAGING_REQ_TAG,
-    STAGING_RSP_TAG,
-    WATERMARK_TAG,
-)
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.mooncake import wire_v0 as mooncake_v0
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKeys,
@@ -95,7 +89,9 @@ from sglang.srt.disaggregation.mooncake.utils import (
     _validate_efa_allocator_compatibility,
     check_mooncake_custom_mem_pool_enabled,
 )
-from sglang.srt.disaggregation.mooncake.wire_v1 import (
+from sglang.srt.disaggregation.mooncake.wire import v0 as mooncake_v0
+from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
+from sglang.srt.disaggregation.mooncake.wire.v1 import (
     MooncakeExport,
     decode_export,
     encode_export,
@@ -396,7 +392,7 @@ def _uses_flat_entry_layout(
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
-    wire_bodies = shared_bodies(trans_ver=1)
+    wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -3829,7 +3825,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
             return False
-        notification = common_v0.parse_abort(msg)
+        notification = legacy.parse_abort(msg)
         if notification is not None:
             self._on_abort_notification(notification)
         return True
@@ -3906,41 +3902,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _parse_prefill_inbound(self, msg: List[bytes]) -> Optional[Inbound]:
         """A message to this prefill rank, or None when it is to be dropped."""
-        tag = msg[0]
-        if is_v1(tag):
+        if is_v1(msg[0]):
             return self.decode_v1(msg)
-        if tag == WATERMARK_TAG:
-            return Inbound(version=LEGACY_WIRE, body=common_v0.parse_watermark(msg))
-        if tag == STAGING_RSP_TAG:
-            return Inbound(version=LEGACY_WIRE, body=common_v0.parse_staging_rsp(msg))
-        if tag == ABORT_TAG:
-            notification = common_v0.parse_abort(msg)
-            if notification is None:
-                return None
-            return Inbound(version=LEGACY_WIRE, body=notification)
-        if mooncake_v0.is_register(msg):
-            return mooncake_v0.parse_register(msg)
-        return mooncake_v0.parse_transfer(msg)
+        return mooncake_v0.parse_to_prefill(msg)
 
     def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[Inbound]:
         """A message to this decode rank, or None when it is to be dropped."""
-        tag = msg[0]
-        if is_v1(tag):
+        if is_v1(msg[0]):
             return self.decode_v1(msg)
-        if tag == mooncake_v0.AUX_DATA_TAG:
-            return mooncake_v0.parse_aux_data(msg)
-        if tag == CHUNK_READY_TAG:
-            chunk = common_v0.parse_chunk_ready(msg)
-            return None if chunk is None else Inbound(version=LEGACY_WIRE, body=chunk)
-        if tag == STAGING_REQ_TAG:
-            return Inbound(version=LEGACY_WIRE, body=common_v0.parse_staging_req(msg))
-        if tag == ABORT_ACK_TAG:
-            if not self.enable_deferred_decode_kv_release:
-                return None
-            ack = common_v0.parse_abort_ack(msg)
-            return None if ack is None else Inbound(version=LEGACY_WIRE, body=ack)
-        status = self.parse_legacy_kv_status(msg)
-        return None if status is None else Inbound(version=LEGACY_WIRE, body=status)
+        return mooncake_v0.parse_to_decode(
+            msg,
+            accept_abort_ack=self.enable_deferred_decode_kv_release,
+            parse_kv_status=self.parse_legacy_kv_status,
+        )
 
     def _serve_control_messages(self, recv, parse, handle) -> None:
         """Parse and handle each control message until teardown."""

@@ -8,12 +8,22 @@ Version 1 export, so its parser yields the same structs a v1 one does.
 from __future__ import annotations
 
 import struct
-from typing import List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
+from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    CHUNK_READY_TAG,
+    STAGING_REQ_TAG,
+    STAGING_RSP_TAG,
+    WATERMARK_TAG,
+)
 from sglang.srt.disaggregation.common.messages import (
     LEGACY_WIRE,
     AuxData,
     Inbound,
+    KvStatus,
     Register,
     Transfer,
     WireError,
@@ -24,7 +34,7 @@ from sglang.srt.disaggregation.common.utils import (
     unpack_int_lists,
     unpack_list_of_buffers,
 )
-from sglang.srt.disaggregation.mooncake.wire_v1 import MooncakeExport, encode_export
+from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport, encode_export
 
 AUX_DATA_TAG = b"AUX_DATA"
 # Frame 0 of a legacy REGISTER, where a TRANSFER carries its room.
@@ -218,3 +228,48 @@ def parse_aux_data(msg: List[bytes]) -> Inbound:
         data=0,
     )
     return Inbound(version=LEGACY_WIRE, body=aux, blobs=[data])
+
+
+# ======== dispatch ========
+
+
+def parse_to_prefill(msg: List[bytes]) -> Optional[Inbound]:
+    """A legacy message to a prefill rank, or None when it is to be dropped."""
+    tag = msg[0]
+    if tag == WATERMARK_TAG:
+        return Inbound(version=LEGACY_WIRE, body=legacy.parse_watermark(msg))
+    if tag == STAGING_RSP_TAG:
+        return Inbound(version=LEGACY_WIRE, body=legacy.parse_staging_rsp(msg))
+    if tag == ABORT_TAG:
+        notification = legacy.parse_abort(msg)
+        if notification is None:
+            return None
+        return Inbound(version=LEGACY_WIRE, body=notification)
+    if is_register(msg):
+        return parse_register(msg)
+    return parse_transfer(msg)
+
+
+def parse_to_decode(
+    msg: List[bytes],
+    *,
+    accept_abort_ack: bool,
+    parse_kv_status: Callable[[List[bytes]], Optional[KvStatus]],
+) -> Optional[Inbound]:
+    """A legacy message to a decode rank, or None when it is to be dropped.
+    KV_STATUS has no tag, so anything unrecognized is parsed as one."""
+    tag = msg[0]
+    if tag == AUX_DATA_TAG:
+        return parse_aux_data(msg)
+    if tag == CHUNK_READY_TAG:
+        chunk = legacy.parse_chunk_ready(msg)
+        return None if chunk is None else Inbound(version=LEGACY_WIRE, body=chunk)
+    if tag == STAGING_REQ_TAG:
+        return Inbound(version=LEGACY_WIRE, body=legacy.parse_staging_req(msg))
+    if tag == ABORT_ACK_TAG:
+        if not accept_abort_ack:
+            return None
+        ack = legacy.parse_abort_ack(msg)
+        return None if ack is None else Inbound(version=LEGACY_WIRE, body=ack)
+    status = parse_kv_status(msg)
+    return None if status is None else Inbound(version=LEGACY_WIRE, body=status)

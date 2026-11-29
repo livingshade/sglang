@@ -1,15 +1,15 @@
 """PD control-plane messages shared by every transfer backend.
 
 Each struct is what a backend's legacy (version 0) parser produces and, except
-for the staging messages, also the body of a v1 message; the legacy frames
-themselves are built and parsed in ``wire_v0`` modules. The staging messages'
-legacy structs carry the prefill's transport key for the decode rank; their
-``*V1`` bodies name the decode rank by address instead, like every other v1
-message.
-Bodies are ``array_like`` (fields go on the wire by position) and
-receivers reject unknown trailing fields, so changing a body's fields needs a
-new Trans Version. Large index arrays travel as separate ZMQ frames referenced
-by ``BlobRef``.
+for the staging messages, also the body of a v1 message. Legacy frames are
+built and parsed in ``common.legacy`` and each backend's ``wire.v0``; which
+struct a v1 message carries is fixed by each backend's ``wire`` package. The
+staging messages' legacy structs carry the prefill's transport key for the
+decode rank; their ``*V1`` bodies name the decode rank by address instead,
+like every other v1 message. Bodies are ``array_like`` (fields go on the wire
+by position) and receivers reject unknown trailing fields, so changing a body's
+fields needs a new Trans Version. Large index arrays travel as separate ZMQ
+frames referenced by ``BlobRef``.
 """
 
 from __future__ import annotations
