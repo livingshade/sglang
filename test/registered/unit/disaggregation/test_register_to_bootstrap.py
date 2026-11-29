@@ -185,6 +185,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         by register_to_bootstrap, without going through CommonKVManager.__init__
         (which requires zmq, ServerArgs model resolution, etc.)."""
         from sglang.srt.disaggregation.common.conn import CommonKVManager
+        from sglang.srt.disaggregation.common.wire import LEGACY_VERSIONS
 
         mgr = MagicMock(spec=CommonKVManager)
         # Bind the real method to the mock
@@ -213,6 +214,9 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.rank_port = 12345
         # Target-only prefill: knows it injects no draft KV.
         mgr.spec_kv_layout = {}
+        mgr.transfer_backend = "mooncake"
+        # A spec mock returns a Mock for class attributes, not their values.
+        mgr.supported_versions = LEGACY_VERSIONS
 
         mgr.kv_args = MagicMock()
         mgr.kv_args.page_size = 16
