@@ -1,7 +1,10 @@
 """PD control-plane messages shared by every transfer backend.
 
-Each struct is both what a backend's legacy parser produces and the body of a
-v1 message. Bodies are ``array_like`` (fields go on the wire by position) and
+Each struct is what a backend's legacy parser produces and, except for the
+staging messages, also the body of a v1 message. The staging messages' legacy
+structs carry the prefill's transport key for the decode rank; their ``*V1``
+bodies name the decode rank by address instead, like every other v1 message.
+Bodies are ``array_like`` (fields go on the wire by position) and
 receivers reject unknown trailing fields, so changing a body's fields needs a
 new Trans Version. Large index arrays travel as separate ZMQ frames referenced
 by ``BlobRef``.
@@ -396,3 +399,48 @@ class Watermark(_Message):
             str(self.tail).encode("ascii"),
             self.session_id.encode("ascii"),
         ]
+
+
+# ======== v1 staging bodies ========
+# A decode rank is named by its REGISTER address; a message to a decode rank
+# needs no name at all, since the receiver is the decode rank itself.
+
+
+class ChunkReadyV1(_Message):
+    """v1 body of CHUNK_READY."""
+
+    room: int
+    chunk_idx: int
+    page_start: int
+    num_pages: int
+    prefill_rank: Optional[int] = None
+
+
+class StagingReqV1(_Message):
+    """v1 body of STAGING_REQ."""
+
+    room: int
+    chunk_idx: int
+    num_pages: int
+    pp_rank: Optional[int] = None
+
+
+class StagingRspV1(_Message):
+    """v1 body of STAGING_RSP; (host, port) is the sending decode rank."""
+
+    room: int
+    chunk_idx: int
+    offset: int
+    round: int
+    end: int
+    host: str
+    port: int
+
+
+class WatermarkV1(_Message):
+    """v1 body of WATERMARK; (host, port) is the sending decode rank."""
+
+    round: int
+    tail: int
+    host: str
+    port: int

@@ -18,6 +18,8 @@ from sglang.srt.disaggregation.common.messages import (
     LEGACY_WIRE,
     KvStatus,
     StagingReq,
+    StagingRsp,
+    Watermark,
     WireVersion,
 )
 from sglang.srt.disaggregation.common.staging_buffer import (
@@ -3238,6 +3240,37 @@ class TestMooncakeWireV1(CustomTestCase):
         self.assertEqual(
             legacy_call.args[1], [b"11", str(int(KVPoll.Failed)).encode(), b"3"]
         )
+
+    def test_v1_staging_replies_reach_the_session_registered_at_that_address(self):
+        """v1 STAGING_RSP and WATERMARK name the decode rank by its REGISTER
+        address; prefill must update the staging state of the session that
+        address registered, and ignore an address that never registered."""
+        decode = self._manager()
+        prefill = self._manager()
+        prefill._peer_sessions = {(decode.local_ip, decode.rank_port): "sess"}
+        tinfo = SimpleNamespace(staging=None)
+        prefill.transfer_infos = {5: {"sess": tinfo}}
+        prefill._staging_ctx = SimpleNamespace(
+            watermark_cv=threading.Condition(), remote_watermarks={}
+        )
+
+        def deliver(body):
+            frames = decode.encode_shared(body, version=self.V1)
+            prefill._on_prefill_inbound(prefill._parse_prefill_inbound(frames))
+
+        deliver(
+            StagingRsp(room=5, chunk_idx=1, offset=64, round=2, end=128, session_id="")
+        )
+        deliver(Watermark(round=3, tail=9, session_id=""))
+        self.assertEqual(
+            (tinfo.staging.offsets[1], tinfo.staging.rounds[1], tinfo.staging.ends[1]),
+            (64, 2, 128),
+        )
+        self.assertEqual(prefill._staging_ctx.remote_watermarks, {"sess": (3, 9)})
+
+        decode.rank_port += 1
+        deliver(Watermark(round=4, tail=0, session_id=""))
+        self.assertEqual(prefill._staging_ctx.remote_watermarks, {"sess": (3, 9)})
 
 
 class TestMooncakePPStaging(unittest.TestCase):

@@ -37,13 +37,17 @@ from sglang.srt.disaggregation.common.messages import (
     AbortNotification,
     AuxData,
     ChunkReady,
+    ChunkReadyV1,
     Inbound,
     KvStatus,
     Register,
     StagingReq,
+    StagingReqV1,
     StagingRsp,
+    StagingRspV1,
     Transfer,
     Watermark,
+    WatermarkV1,
     WireError,
     WireVersion,
     int32_blob,
@@ -4036,6 +4040,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         elif isinstance(body, StagingRsp):
             # Staging: decode replies with allocated staging offset
             handle_staging_rsp(body, self.transfer_infos)
+        elif isinstance(body, (WatermarkV1, StagingRspV1)):
+            self._on_v1_staging_from_decode(body)
         elif isinstance(body, AbortNotification):
             # An ABORT can precede the decode rank's REGISTER.
             if body.decode_ip is not None and body.decode_port is not None:
@@ -4054,6 +4060,36 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "Dropping unexpected %s on a prefill rank", type(body).__name__
             )
 
+    def _on_v1_staging_from_decode(self, body) -> None:
+        """Resolve the decode rank's address to the session the staging state
+        is keyed by, then handle it as its legacy message."""
+        session_id = self._peer_sessions.get((body.host, body.port))
+        if session_id is None:
+            logger.warning(
+                "Dropping %s from unregistered decode rank %s:%s",
+                type(body).__name__,
+                body.host,
+                body.port,
+            )
+            return
+        if isinstance(body, WatermarkV1):
+            handle_watermark_msg(
+                self._staging_ctx,
+                Watermark(round=body.round, tail=body.tail, session_id=session_id),
+            )
+        else:
+            handle_staging_rsp(
+                StagingRsp(
+                    room=body.room,
+                    chunk_idx=body.chunk_idx,
+                    offset=body.offset,
+                    round=body.round,
+                    end=body.end,
+                    session_id=session_id,
+                ),
+                self.transfer_infos,
+            )
+
     def _on_decode_inbound(self, inbound: Inbound) -> None:
         body = inbound.body
         if isinstance(body, AuxData):
@@ -4064,6 +4100,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         elif isinstance(body, StagingReq):
             # Staging: prefill pre-requests staging allocation before forward
             self._handle_staging_req(body)
+        elif isinstance(body, ChunkReadyV1):
+            # The fan-in only counts writers, so the legacy writer key is unused.
+            self.on_chunk_ready(
+                ChunkReady(
+                    room=body.room,
+                    chunk_idx=body.chunk_idx,
+                    page_start=body.page_start,
+                    num_pages=body.num_pages,
+                    writer_id="",
+                    prefill_rank=body.prefill_rank,
+                )
+            )
+        elif isinstance(body, StagingReqV1):
+            # Decode only echoes the legacy key; its v1 replies carry its own
+            # address instead.
+            self._handle_staging_req(
+                StagingReq(
+                    room=body.room,
+                    chunk_idx=body.chunk_idx,
+                    num_pages=body.num_pages,
+                    session_id="",
+                    pp_rank=body.pp_rank,
+                )
+            )
         elif isinstance(body, AbortAck):
             self.on_abort_ack(body)
         elif isinstance(body, KvStatus):

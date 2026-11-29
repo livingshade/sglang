@@ -52,8 +52,15 @@ from sglang.srt.disaggregation.common.messages import (
     AckTarget,
     Bootstrap,
     ChunkReady,
+    ChunkReadyV1,
     Inbound,
     KvStatus,
+    StagingReq,
+    StagingReqV1,
+    StagingRsp,
+    StagingRspV1,
+    Watermark,
+    WatermarkV1,
     WireError,
     WireVersion,
 )
@@ -797,7 +804,44 @@ class CommonKVManager(BaseKVManager):
         """A shared message whose legacy frames are the same on every backend."""
         if version.ver == 0:
             return body.to_zmq()
-        return self.wire_codec.encode(body, version=version)
+        return self.wire_codec.encode(self._v1_body(body), version=version)
+
+    def _v1_body(self, body):
+        """Staging messages drop the legacy transport key for the decode rank;
+        those from a decode rank carry its REGISTER address instead."""
+        if isinstance(body, StagingReq):
+            return StagingReqV1(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                num_pages=body.num_pages,
+                pp_rank=body.pp_rank,
+            )
+        if isinstance(body, ChunkReady):
+            return ChunkReadyV1(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                page_start=body.page_start,
+                num_pages=body.num_pages,
+                prefill_rank=body.prefill_rank,
+            )
+        if isinstance(body, StagingRsp):
+            return StagingRspV1(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                offset=body.offset,
+                round=body.round,
+                end=body.end,
+                host=self.local_ip,
+                port=self.rank_port,
+            )
+        if isinstance(body, Watermark):
+            return WatermarkV1(
+                round=body.round,
+                tail=body.tail,
+                host=self.local_ip,
+                port=self.rank_port,
+            )
+        return body
 
     def encode_to_decode(self, body, *, host: str, port: int) -> List[bytes]:
         return self.encode_shared(body, version=self.peer_wire_version(host, port))
