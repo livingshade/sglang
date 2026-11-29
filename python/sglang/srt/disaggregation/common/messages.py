@@ -1,9 +1,11 @@
 """PD control-plane messages shared by every transfer backend.
 
-Each struct is what a backend's legacy parser produces and, except for the
-staging messages, also the body of a v1 message. The staging messages' legacy
-structs carry the prefill's transport key for the decode rank; their ``*V1``
-bodies name the decode rank by address instead, like every other v1 message.
+Each struct is what a backend's legacy (version 0) parser produces and, except
+for the staging messages, also the body of a v1 message; the legacy frames
+themselves are built and parsed in ``wire_v0`` modules. The staging messages'
+legacy structs carry the prefill's transport key for the decode rank; their
+``*V1`` bodies name the decode rank by address instead, like every other v1
+message.
 Bodies are ``array_like`` (fields go on the wire by position) and
 receivers reject unknown trailing fields, so changing a body's fields needs a
 new Trans Version. Large index arrays travel as separate ZMQ frames referenced
@@ -20,14 +22,6 @@ import numpy as np
 import numpy.typing as npt
 
 logger = logging.getLogger(__name__)
-
-ABORT_TAG = b"ABORT"
-ABORT_ACK_TAG = b"ABORT_ACK"
-BOOTSTRAP_TAG = b"BOOTSTRAP"
-CHUNK_READY_TAG = b"CHUNK_READY"
-STAGING_REQ_TAG = b"STAGING_REQ"
-STAGING_RSP_TAG = b"STAGING_RSP"
-WATERMARK_TAG = b"WATERMARK"
 
 # 0-based index into the message's ZMQ frames[1:].
 BlobRef = int
@@ -143,54 +137,6 @@ class AbortNotification(_Message):
     decode_port: Optional[int] = None
     generation: Optional[int] = None
 
-    @classmethod
-    def from_zmq_legacy(cls, msg: List[bytes]) -> Optional[AbortNotification]:
-        if len(msg) < 2:
-            logger.warning("Malformed ABORT message: too few frames (%d)", len(msg))
-            return None
-
-        try:
-            room = int(msg[1].decode("ascii"))
-        except (ValueError, UnicodeDecodeError):
-            logger.warning("Malformed ABORT message: invalid room field %r", msg[1])
-            return None
-
-        if len(msg) < 4:
-            return cls(room=room)
-
-        try:
-            decode_ip = msg[2].decode("ascii")
-            decode_port = int(msg[3].decode("ascii"))
-        except (ValueError, UnicodeDecodeError):
-            logger.warning("Malformed ABORT message: invalid return address")
-            return cls(room=room)
-
-        generation = None
-        if len(msg) >= 5:
-            try:
-                generation = int(msg[4].decode("ascii"))
-            except (ValueError, UnicodeDecodeError):
-                logger.warning("Malformed ABORT message: invalid generation")
-        return cls(
-            room=room,
-            decode_ip=decode_ip,
-            decode_port=decode_port,
-            generation=generation,
-        )
-
-    def to_zmq_legacy(self) -> List[bytes]:
-        frames = [ABORT_TAG, str(self.room).encode("ascii")]
-        if self.decode_ip is not None and self.decode_port is not None:
-            frames.extend(
-                [
-                    self.decode_ip.encode("ascii"),
-                    str(self.decode_port).encode("ascii"),
-                ]
-            )
-            if self.generation is not None:
-                frames.append(str(self.generation).encode("ascii"))
-        return frames
-
     def deferred_ack_target(self) -> Optional[AckTarget]:
         if self.decode_ip is None or self.decode_port is None:
             return None
@@ -212,31 +158,6 @@ class AbortAck(_Message):
     prefill_rank: int
     generation: Optional[int] = None
 
-    @classmethod
-    def from_zmq_legacy(cls, msg: List[bytes]) -> Optional[AbortAck]:
-        if len(msg) < 3:
-            logger.warning("Incomplete ABORT_ACK received")
-            return None
-        try:
-            return cls(
-                room=int(msg[1].decode("ascii")),
-                prefill_rank=int(msg[2].decode("ascii")),
-                generation=(int(msg[3].decode("ascii")) if len(msg) >= 4 else None),
-            )
-        except (ValueError, UnicodeDecodeError):
-            logger.warning("Malformed ABORT_ACK received")
-            return None
-
-    def to_zmq_legacy(self) -> List[bytes]:
-        frames = [
-            ABORT_ACK_TAG,
-            str(self.room).encode("ascii"),
-            str(self.prefill_rank).encode("ascii"),
-        ]
-        if self.generation is not None:
-            frames.append(str(self.generation).encode("ascii"))
-        return frames
-
 
 class AckTarget(NamedTuple):
     ip: str
@@ -251,14 +172,6 @@ class Bootstrap(_Message):
     room: int
     host: str
     port: int
-
-    def to_zmq_legacy(self) -> List[bytes]:
-        return [
-            BOOTSTRAP_TAG,
-            str(self.room).encode("ascii"),
-            self.host.encode("ascii"),
-            str(self.port).encode("ascii"),
-        ]
 
 
 class AuxData(_Message):
@@ -281,35 +194,6 @@ class ChunkReady(_Message):
     writer_id: str
     prefill_rank: Optional[int] = None
 
-    @classmethod
-    def from_zmq_legacy(cls, msg: List[bytes]) -> Optional[ChunkReady]:
-        try:
-            room, chunk_idx, page_start, num_pages = (
-                int(part.decode("ascii")) for part in msg[1:5]
-            )
-            writer_id = msg[5].decode("ascii")
-        except (IndexError, ValueError, UnicodeDecodeError):
-            logger.warning("Dropping malformed CHUNK_READY message")
-            return None
-        return cls(
-            room=room,
-            chunk_idx=chunk_idx,
-            page_start=page_start,
-            num_pages=num_pages,
-            writer_id=writer_id,
-        )
-
-    def to_zmq_legacy(self) -> List[bytes]:
-        return [
-            CHUNK_READY_TAG,
-            str(self.room).encode("ascii"),
-            str(self.chunk_idx).encode("ascii"),
-            str(self.page_start).encode("ascii"),
-            str(self.num_pages).encode("ascii"),
-            self.writer_id.encode("ascii"),
-            str(self.prefill_rank).encode("ascii"),
-        ]
-
 
 class StagingReq(_Message):
     """Prefill rank -> decode rank: allocate staging for one chunk."""
@@ -320,28 +204,6 @@ class StagingReq(_Message):
     # The prefill's key for this decode rank, echoed in StagingRsp and Watermark.
     session_id: str
     pp_rank: Optional[int] = None
-
-    @classmethod
-    def from_zmq_legacy(cls, msg: List[bytes]) -> StagingReq:
-        return cls(
-            room=int(msg[1].decode("ascii")),
-            chunk_idx=int(msg[2].decode("ascii")),
-            num_pages=int(msg[3].decode("ascii")),
-            session_id=msg[4].decode("ascii"),
-            pp_rank=int(msg[5].decode("ascii")) if len(msg) > 5 else None,
-        )
-
-    def to_zmq_legacy(self) -> List[bytes]:
-        frames = [
-            STAGING_REQ_TAG,
-            str(self.room).encode("ascii"),
-            str(self.chunk_idx).encode("ascii"),
-            str(self.num_pages).encode("ascii"),
-            self.session_id.encode("ascii"),
-        ]
-        if self.pp_rank is not None:
-            frames.append(str(self.pp_rank).encode("ascii"))
-        return frames
 
 
 class StagingRsp(_Message):
@@ -354,28 +216,6 @@ class StagingRsp(_Message):
     end: int
     session_id: str
 
-    @classmethod
-    def from_zmq_legacy(cls, msg: List[bytes]) -> StagingRsp:
-        return cls(
-            room=int(msg[1].decode("ascii")),
-            chunk_idx=int(msg[2].decode("ascii")),
-            offset=int(msg[3].decode("ascii")),
-            round=int(msg[4].decode("ascii")),
-            end=int(msg[5].decode("ascii")),
-            session_id=msg[6].decode("ascii"),
-        )
-
-    def to_zmq_legacy(self) -> List[bytes]:
-        return [
-            STAGING_RSP_TAG,
-            str(self.room).encode("ascii"),
-            str(self.chunk_idx).encode("ascii"),
-            str(self.offset).encode("ascii"),
-            str(self.round).encode("ascii"),
-            str(self.end).encode("ascii"),
-            self.session_id.encode("ascii"),
-        ]
-
 
 class Watermark(_Message):
     """Decode rank -> prefill rank: how far the staging ring has been freed."""
@@ -383,22 +223,6 @@ class Watermark(_Message):
     round: int
     tail: int
     session_id: str
-
-    @classmethod
-    def from_zmq_legacy(cls, msg: List[bytes]) -> Watermark:
-        return cls(
-            round=int(msg[1].decode("ascii")),
-            tail=int(msg[2].decode("ascii")),
-            session_id=msg[3].decode("ascii") if len(msg) > 3 else "",
-        )
-
-    def to_zmq_legacy(self) -> List[bytes]:
-        return [
-            WATERMARK_TAG,
-            str(self.round).encode("ascii"),
-            str(self.tail).encode("ascii"),
-            self.session_id.encode("ascii"),
-        ]
 
 
 # ======== v1 staging bodies ========

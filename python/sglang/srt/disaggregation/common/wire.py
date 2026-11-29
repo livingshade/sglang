@@ -178,7 +178,12 @@ class WireCodec:
         self._decoders = {
             key: msgspec.msgpack.Decoder(body) for key, body in bodies.items()
         }
-        self._msg_types = {body: msg_type for (msg_type, _), body in bodies.items()}
+        # Keyed by Trans Version too, so a body is only sent in a version that
+        # defines it.
+        self._msg_types = {
+            (body, trans_ver): msg_type
+            for (msg_type, trans_ver), body in bodies.items()
+        }
 
     def accepts(self, version: WireVersion) -> bool:
         # Ver 0 is legacy, which never carries a header.
@@ -192,13 +197,19 @@ class WireCodec:
         version: WireVersion,
         blobs: Sequence[bytes] = (),
     ) -> List[bytes]:
+        msg_type = self._msg_types.get((type(body), version.trans_ver))
+        if msg_type is None:
+            raise ValueError(
+                f"{type(body).__name__} is not a message of Trans Version "
+                f"{version.trans_ver}"
+            )
         frame0 = bytearray(
             _HEADER.pack(
                 WIRE_MARKER,
                 version.ver,
                 self.transport,
                 version.trans_ver,
-                self._msg_types[type(body)],
+                msg_type,
                 0,
             )
         )

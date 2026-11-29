@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.common import wire_v0
 from sglang.srt.disaggregation.common.conn import (
     ABORT_TAG,
     AbortNotification,
@@ -25,11 +26,6 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
-)
-from sglang.srt.disaggregation.common.messages import (
-    StagingReq,
-    StagingRsp,
-    Watermark,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
@@ -1143,7 +1139,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     continue
                 if msg[0] == b"STAGING_REQ":
                     if self.enable_staging:
-                        self._handle_staging_req(StagingReq.from_zmq_legacy(msg))
+                        self._handle_staging_req(wire_v0.parse_staging_req(msg))
                     continue
                 if self.handle_abort_ack_message(msg):
                     continue
@@ -3644,7 +3640,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if not msg or msg[0] != ABORT_TAG:
             return False
 
-        notification = AbortNotification.from_zmq_legacy(msg)
+        notification = wire_v0.parse_abort(msg)
         if notification is None:
             return True
         room_to_be_aborted = notification.room
@@ -3701,7 +3697,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if self.enable_staging:
                         handle_watermark_msg(
                             self._staging_ctx,
-                            Watermark.from_zmq_legacy(waiting_req_bytes),
+                            wire_v0.parse_watermark(waiting_req_bytes),
                         )
                     continue
 
@@ -3709,7 +3705,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if waiting_req_bytes[0] == b"STAGING_RSP":
                     if self.enable_staging:
                         handle_staging_rsp(
-                            StagingRsp.from_zmq_legacy(waiting_req_bytes),
+                            wire_v0.parse_staging_rsp(waiting_req_bytes),
                             self.transfer_infos,
                         )
                     continue

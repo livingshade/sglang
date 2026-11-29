@@ -37,15 +37,12 @@ from sglang.srt.disaggregation.base.conn import (
     KVTransferMetric,
     StateType,
 )
+from sglang.srt.disaggregation.common import wire_v0
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
 from sglang.srt.disaggregation.common.messages import (
-    ABORT_ACK_TAG,
-    ABORT_TAG,
-    BOOTSTRAP_TAG,
-    CHUNK_READY_TAG,
     LEGACY_WIRE,
     AbortAck,
     AbortNotification,
@@ -76,6 +73,12 @@ from sglang.srt.disaggregation.common.wire import (
     is_v1,
     negotiate_versions,
     peek_msg_type,
+)
+from sglang.srt.disaggregation.common.wire_v0 import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    BOOTSTRAP_TAG,
+    CHUNK_READY_TAG,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
@@ -803,7 +806,7 @@ class CommonKVManager(BaseKVManager):
     def encode_shared(self, body, *, version: WireVersion) -> List[bytes]:
         """A shared message whose legacy frames are the same on every backend."""
         if version.ver == 0:
-            return body.to_zmq_legacy()
+            return wire_v0.encode(body)
         return self.wire_codec.encode(self._v1_body(body), version=version)
 
     def _v1_body(self, body):
@@ -1187,7 +1190,7 @@ class CommonKVManager(BaseKVManager):
     def handle_chunk_ready(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != CHUNK_READY_TAG:
             return False
-        chunk = ChunkReady.from_zmq_legacy(msg)
+        chunk = wire_v0.parse_chunk_ready(msg)
         if chunk is not None:
             self.on_chunk_ready(chunk)
         return True
@@ -1357,7 +1360,7 @@ class CommonKVManager(BaseKVManager):
             return False
         if not self.enable_deferred_decode_kv_release:
             return True
-        ack = AbortAck.from_zmq_legacy(msg)
+        ack = wire_v0.parse_abort_ack(msg)
         if ack is not None:
             self.on_abort_ack(ack)
         return True

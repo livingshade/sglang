@@ -21,6 +21,7 @@ from test_deferred_decode_kv_release import (
 )
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import wire_v0
 from sglang.srt.disaggregation.common.conn import AbortNotification, AckTarget
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mori.conn import (
@@ -59,7 +60,7 @@ def _manager(enabled: bool = True) -> MoriKVManager:
 
 
 def _abort_message(room: int = 11) -> list[bytes]:
-    return AbortNotification(room, "10.0.0.3", 6000, ABORT_GENERATION).to_zmq_legacy()
+    return wire_v0.encode(AbortNotification(room, "10.0.0.3", 6000, ABORT_GENERATION))
 
 
 def _chunk(room: int = 11) -> TransferKVChunk:

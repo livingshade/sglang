@@ -24,6 +24,7 @@ import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation import decode as decode_mod
 from sglang.srt.disaggregation.base.conn import BaseKVManager, KVPoll
+from sglang.srt.disaggregation.common import wire_v0
 from sglang.srt.disaggregation.common.conn import (
     ABORT_ACK_TAG,
     AbortAck,
@@ -169,12 +170,14 @@ class DeferredAbortNotificationScenarios:
         manager._maybe_ack_drained_abort(self.room)
 
     def _abort_message(self) -> list[bytes]:
-        return AbortNotification(
-            self.room,
-            self.decode_ip,
-            self.decode_port,
-            ABORT_GENERATION,
-        ).to_zmq_legacy()
+        return wire_v0.encode(
+            AbortNotification(
+                self.room,
+                self.decode_ip,
+                self.decode_port,
+                ABORT_GENERATION,
+            )
+        )
 
     def test_deferred_ack_follows_room_status_and_outstanding_transfers(self):
         target = AckTarget(
@@ -256,7 +259,7 @@ class TestCommonAbortAckDispatch(CustomTestCase):
         generation = mgr.register_deferred_abort_room(103)
 
         claimed = mgr.handle_abort_ack_message(
-            AbortAck(103, 4, generation).to_zmq_legacy()
+            wire_v0.encode(AbortAck(103, 4, generation))
         )
 
         self.assertTrue(claimed)
@@ -299,7 +302,7 @@ class TestCommonAbortAckDispatch(CustomTestCase):
                 sent.append(
                     (
                         room in mgr._deferred_abort_ack_tracker,
-                        AbortNotification.from_zmq_legacy(frames),
+                        wire_v0.parse_abort(frames),
                     )
                 )
 

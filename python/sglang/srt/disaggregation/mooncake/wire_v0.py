@@ -1,15 +1,14 @@
-"""Mooncake's control messages: its REGISTER export and its legacy frames.
+"""Mooncake's legacy (version 0) REGISTER, TRANSFER and AUX_DATA frames.
 
-The legacy (version 0) frames are frozen: build and parse them byte for byte
-as releases before the versioned wire format did.
+Frozen: build and parse them byte for byte as releases before the versioned
+wire format did. A legacy REGISTER's buffers are repacked into the Trans
+Version 1 export, so its parser yields the same structs a v1 one does.
 """
 
 from __future__ import annotations
 
 import struct
 from typing import List, Optional, Sequence
-
-import msgspec
 
 from sglang.srt.disaggregation.common.messages import (
     LEGACY_WIRE,
@@ -25,43 +24,11 @@ from sglang.srt.disaggregation.common.utils import (
     unpack_int_lists,
     unpack_list_of_buffers,
 )
+from sglang.srt.disaggregation.mooncake.wire_v1 import MooncakeExport, encode_export
 
 AUX_DATA_TAG = b"AUX_DATA"
 # Frame 0 of a legacy REGISTER, where a TRANSFER carries its room.
 _LEGACY_REGISTER_ROOM = b"None"
-
-
-class MooncakeExport(
-    msgspec.Struct,
-    array_like=True,
-    forbid_unknown_fields=True,
-    omit_defaults=True,
-    frozen=True,
-):
-    """A decode rank's Mooncake buffers, opaque to the shared protocol."""
-
-    session_id: str
-    kv_ptrs: List[int]
-    aux_ptrs: List[int]
-    state_data_ptrs: List[List[int]] = []
-    staging_base_ptr: int = 0
-
-
-_export_encoder = msgspec.msgpack.Encoder()
-_export_decoder = msgspec.msgpack.Decoder(MooncakeExport)
-
-
-def encode_export(export: MooncakeExport) -> bytes:
-    return _export_encoder.encode(export)
-
-
-def decode_export(buf: bytes) -> MooncakeExport:
-    # One export layout so far: Trans Version 1's, which a legacy REGISTER is
-    # also repacked into.
-    try:
-        return _export_decoder.decode(buf)
-    except msgspec.DecodeError as e:
-        raise WireError(f"REGISTER export does not decode: {e}") from e
 
 
 def _pack_u64s(values: Sequence[int]) -> bytes:
@@ -85,7 +52,7 @@ def _int_or(msg: List[bytes], index: int, default):
 # ======== REGISTER ========
 
 
-def encode_legacy_register(register: Register, export: MooncakeExport) -> List[bytes]:
+def encode_register(register: Register, export: MooncakeExport) -> List[bytes]:
     staging = export.staging_base_ptr != 0 or register.staging_total_size != 0
     return [
         _LEGACY_REGISTER_ROOM,
@@ -116,7 +83,7 @@ def encode_legacy_register(register: Register, export: MooncakeExport) -> List[b
     ]
 
 
-def parse_legacy_register(msg: List[bytes]) -> Inbound:
+def parse_register(msg: List[bytes]) -> Inbound:
     """Frames appended after the first release parse as absent from an older peer."""
     staging_base_ptr = (
         struct.unpack("Q", msg[15])[0] if len(msg) > 15 and len(msg[15]) == 8 else 0
@@ -162,14 +129,14 @@ def parse_legacy_register(msg: List[bytes]) -> Inbound:
     return Inbound(version=LEGACY_WIRE, body=register, blobs=[encode_export(export)])
 
 
-def is_legacy_register(msg: List[bytes]) -> bool:
+def is_register(msg: List[bytes]) -> bool:
     return msg[0] == _LEGACY_REGISTER_ROOM
 
 
 # ======== TRANSFER ========
 
 
-def encode_legacy_transfer(
+def encode_transfer(
     transfer: Transfer, blobs: Sequence[bytes], *, session_id: str
 ) -> List[bytes]:
     def blob(ref: Optional[int]) -> bytes:
@@ -189,7 +156,7 @@ def encode_legacy_transfer(
     ]
 
 
-def parse_legacy_transfer(msg: List[bytes]) -> Inbound:
+def parse_transfer(msg: List[bytes]) -> Inbound:
     """A legacy TRANSFER's rank is dummy iff it has neither KV nor aux index."""
     room = int(msg[0].decode("ascii"))
     host = msg[1].decode("ascii")
@@ -229,7 +196,7 @@ def parse_legacy_transfer(msg: List[bytes]) -> Inbound:
 # ======== AUX_DATA ========
 
 
-def encode_legacy_aux_data(aux: AuxData, data: bytes) -> List[bytes]:
+def encode_aux_data(aux: AuxData, data: bytes) -> List[bytes]:
     return [
         AUX_DATA_TAG,
         _ascii(aux.room),
@@ -240,7 +207,7 @@ def encode_legacy_aux_data(aux: AuxData, data: bytes) -> List[bytes]:
     ]
 
 
-def parse_legacy_aux_data(msg: List[bytes]) -> Inbound:
+def parse_aux_data(msg: List[bytes]) -> Inbound:
     data = msg[5]
     if len(data) != struct.unpack(">I", msg[4])[0]:
         raise WireError(f"AUX_DATA length mismatch for bootstrap_room {msg[1]}")

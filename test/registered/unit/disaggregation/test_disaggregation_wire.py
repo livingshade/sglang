@@ -8,11 +8,13 @@ from collections import defaultdict, deque
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
 
+import msgspec
 import numpy as np
 import torch
 import torch.distributed as dist
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.common import wire_v0
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.messages import (
     LEGACY_WIRE,
@@ -52,7 +54,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     TransferInfo,
 )
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
-from sglang.srt.disaggregation.mooncake.wire import decode_export
+from sglang.srt.disaggregation.mooncake.wire_v1 import MooncakeExport, decode_export
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import (
@@ -2668,7 +2670,7 @@ class TestStagingWatermark(unittest.TestCase):
             bootstrap_infos=[bootstrap_info],
         )
         receiver._connect_to_bootstrap_server.return_value = (sock, threading.Lock())
-        receiver.encode_to_prefill.side_effect = lambda body: body.to_zmq_legacy()
+        receiver.encode_to_prefill.side_effect = wire_v0.encode
         handler = object.__new__(DecodeStagingHandler)
         handler.staging_allocator = Mock()
         handler.staging_allocator.get_watermark.return_value = (3, 0)
@@ -3209,6 +3211,131 @@ class TestMooncakeWireV1(CustomTestCase):
                     manager._parse_prefill_inbound([bytes(frame0), *frames[1:]])
                 )
 
+    def test_trans_version_1_schema_is_frozen(self):
+        """Mooncake's Trans Version 1 is on the wire: a field added, moved,
+        retyped or given a new default in a struct it uses changes what
+        deployed peers send and parse. Change it with a new Trans Version."""
+
+        def describe(struct):
+            config = struct.__struct_config__
+            assert config.array_like and config.forbid_unknown_fields
+            assert config.omit_defaults
+            lines = []
+            for field in msgspec.structs.fields(struct):
+                kind = field.type
+                name = kind.__name__ if isinstance(kind, type) else str(kind)
+                line = f"{field.name}: {name.replace('typing.', '')}"
+                if field.default is not msgspec.NODEFAULT:
+                    line += f" = {field.default!r}"
+                elif field.default_factory is not msgspec.NODEFAULT:
+                    line += f" = {field.default_factory()!r}"
+                lines.append(line)
+            return lines
+
+        schema = {
+            msg_type.name: describe(body)
+            for (msg_type, trans_ver), body in MooncakeKVManager.wire_bodies.items()
+            if trans_ver == 1
+        }
+        schema["export"] = describe(MooncakeExport)
+        self.assertEqual(
+            schema,
+            {
+                "REGISTER": [
+                    "host: str",
+                    "port: int",
+                    "export: int",
+                    "tp_rank: int",
+                    "attn_tp_size: int",
+                    "kv_item_len: int",
+                    "kv_item_lens: List[int] = []",
+                    "aux_item_lens: Optional[List[int]] = None",
+                    "state_item_lens: List[List[int]] = []",
+                    "state_dim_per_tensor: List[List[int]] = []",
+                    "kv_layer_ids: List[int] = []",
+                    "state_layer_ids: List[List[int]] = []",
+                    "dcp_size: int = 1",
+                    "dcp_rank: int = 0",
+                    "draft_rows_dcp_collapsed: bool = False",
+                    "num_draft_entries: Optional[int] = None",
+                    "needs_full_draft_kv: bool = True",
+                    "staging_total_size: int = 0",
+                    "staging_slot_layer_ids: List[int] = []",
+                ],
+                "TRANSFER": [
+                    "room: int",
+                    "host: str",
+                    "port: int",
+                    "required_dst_info_num: int",
+                    "is_dummy: bool = False",
+                    "kv_indices: Optional[int] = None",
+                    "aux_index: Optional[int] = None",
+                    "state_indices: List[int] = []",
+                    "decode_prefix_len: int = 0",
+                    "device_kv_indices: Optional[int] = None",
+                ],
+                "KV_STATUS": [
+                    "room: int",
+                    "status: int",
+                    "prefill_rank: int",
+                    "failure_reason: Optional[str] = None",
+                ],
+                "ABORT": [
+                    "room: int",
+                    "decode_ip: Optional[str] = None",
+                    "decode_port: Optional[int] = None",
+                    "generation: Optional[int] = None",
+                ],
+                "ABORT_ACK": [
+                    "room: int",
+                    "prefill_rank: int",
+                    "generation: Optional[int] = None",
+                ],
+                "CHUNK_READY": [
+                    "room: int",
+                    "chunk_idx: int",
+                    "page_start: int",
+                    "num_pages: int",
+                    "prefill_rank: Optional[int] = None",
+                ],
+                "STAGING_REQ": [
+                    "room: int",
+                    "chunk_idx: int",
+                    "num_pages: int",
+                    "pp_rank: Optional[int] = None",
+                ],
+                "STAGING_RSP": [
+                    "room: int",
+                    "chunk_idx: int",
+                    "offset: int",
+                    "round: int",
+                    "end: int",
+                    "host: str",
+                    "port: int",
+                ],
+                "WATERMARK": [
+                    "round: int",
+                    "tail: int",
+                    "host: str",
+                    "port: int",
+                ],
+                "AUX_DATA": [
+                    "room: int",
+                    "buffer_index: int",
+                    "aux_index: int",
+                    "data: int",
+                ],
+                "BOOTSTRAP": ["room: int", "host: str", "port: int"],
+                "export": [
+                    "session_id: str",
+                    "kv_ptrs: List[int]",
+                    "aux_ptrs: List[int]",
+                    "state_data_ptrs: List[List[int]] = []",
+                    "staging_base_ptr: int = 0",
+                ],
+            },
+        )
+
     def test_prefill_control_loop_survives_v1_bodies_with_bad_blobs(self):
         """A v1 REGISTER whose export does not decode, or a non-dummy TRANSFER
         without KV indices, passes header and body decoding; handling it must
@@ -3309,7 +3436,7 @@ class TestMooncakePPStaging(unittest.TestCase):
         receiver = SimpleNamespace(
             chunk_staging_infos=[],
             _connect_to_bootstrap_server=Mock(return_value=(sock, threading.Lock())),
-            encode_to_prefill=lambda body: body.to_zmq_legacy(),
+            encode_to_prefill=wire_v0.encode,
         )
         allocator = SimpleNamespace(
             assign=Mock(return_value=(3, 128, 0)), total_size=1 << 20

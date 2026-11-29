@@ -17,6 +17,7 @@ import zmq
 from mori.io import EngineDesc, MemoryDesc
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.common import wire_v0
 from sglang.srt.disaggregation.common.conn import (
     ABORT_TAG,
     AbortNotification,
@@ -877,7 +878,7 @@ class MoriKVManager(CommonKVManager):
 
     def _handle_abort_message(self, msg: List[bytes]) -> None:
         """Handle ABORT and defer its ACK until this rank's writes drain."""
-        notification = AbortNotification.from_zmq_legacy(msg)
+        notification = wire_v0.parse_abort(msg)
         if notification is None:
             return
         bootstrap_room = notification.room

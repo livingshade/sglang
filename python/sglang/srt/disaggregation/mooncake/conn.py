@@ -16,6 +16,7 @@ import torch
 from prometheus_client import Counter
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.common import wire_v0 as common_v0
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
@@ -26,13 +27,7 @@ from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
 )
 from sglang.srt.disaggregation.common.messages import (
-    ABORT_ACK_TAG,
-    ABORT_TAG,
-    CHUNK_READY_TAG,
     LEGACY_WIRE,
-    STAGING_REQ_TAG,
-    STAGING_RSP_TAG,
-    WATERMARK_TAG,
     AbortAck,
     AbortNotification,
     AuxData,
@@ -73,7 +68,16 @@ from sglang.srt.disaggregation.common.utils import (
     run_on_device,
 )
 from sglang.srt.disaggregation.common.wire import is_v1, shared_bodies
+from sglang.srt.disaggregation.common.wire_v0 import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    CHUNK_READY_TAG,
+    STAGING_REQ_TAG,
+    STAGING_RSP_TAG,
+    WATERMARK_TAG,
+)
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake import wire_v0 as mooncake_v0
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKeys,
@@ -91,18 +95,10 @@ from sglang.srt.disaggregation.mooncake.utils import (
     _validate_efa_allocator_compatibility,
     check_mooncake_custom_mem_pool_enabled,
 )
-from sglang.srt.disaggregation.mooncake.wire import (
-    AUX_DATA_TAG,
+from sglang.srt.disaggregation.mooncake.wire_v1 import (
     MooncakeExport,
     decode_export,
     encode_export,
-    encode_legacy_aux_data,
-    encode_legacy_register,
-    encode_legacy_transfer,
-    is_legacy_register,
-    parse_legacy_aux_data,
-    parse_legacy_register,
-    parse_legacy_transfer,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import Copy, Status
@@ -221,7 +217,7 @@ class TransferInfo:
     @classmethod
     def from_zmq(cls, msg: List[bytes]) -> TransferInfo:
         return cls.from_message(
-            parse_legacy_transfer(msg), session_id=msg[3].decode("ascii")
+            mooncake_v0.parse_transfer(msg), session_id=msg[3].decode("ascii")
         )
 
 
@@ -303,7 +299,7 @@ class KVArgsRegisterInfo:
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]) -> KVArgsRegisterInfo:
-        inbound = parse_legacy_register(msg)
+        inbound = mooncake_v0.parse_register(msg)
         return cls.from_message(
             inbound.body, decode_export(inbound.blob(inbound.body.export))
         )
@@ -2653,7 +2649,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         aux = AuxData(room=room, buffer_index=buffer_index, aux_index=aux_index, data=0)
         version = self.peer_wire_version(remote, dst_port)
         if version.ver == 0:
-            frames = encode_legacy_aux_data(aux, data)
+            frames = mooncake_v0.encode_aux_data(aux, data)
         else:
             frames = self.wire_codec.encode(aux, version=version, blobs=[data])
         self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
@@ -3833,7 +3829,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
             return False
-        notification = AbortNotification.from_zmq_legacy(msg)
+        notification = common_v0.parse_abort(msg)
         if notification is not None:
             self._on_abort_notification(notification)
         return True
@@ -3914,34 +3910,34 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if is_v1(tag):
             return self.decode_v1(msg)
         if tag == WATERMARK_TAG:
-            return Inbound(version=LEGACY_WIRE, body=Watermark.from_zmq_legacy(msg))
+            return Inbound(version=LEGACY_WIRE, body=common_v0.parse_watermark(msg))
         if tag == STAGING_RSP_TAG:
-            return Inbound(version=LEGACY_WIRE, body=StagingRsp.from_zmq_legacy(msg))
+            return Inbound(version=LEGACY_WIRE, body=common_v0.parse_staging_rsp(msg))
         if tag == ABORT_TAG:
-            notification = AbortNotification.from_zmq_legacy(msg)
+            notification = common_v0.parse_abort(msg)
             if notification is None:
                 return None
             return Inbound(version=LEGACY_WIRE, body=notification)
-        if is_legacy_register(msg):
-            return parse_legacy_register(msg)
-        return parse_legacy_transfer(msg)
+        if mooncake_v0.is_register(msg):
+            return mooncake_v0.parse_register(msg)
+        return mooncake_v0.parse_transfer(msg)
 
     def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[Inbound]:
         """A message to this decode rank, or None when it is to be dropped."""
         tag = msg[0]
         if is_v1(tag):
             return self.decode_v1(msg)
-        if tag == AUX_DATA_TAG:
-            return parse_legacy_aux_data(msg)
+        if tag == mooncake_v0.AUX_DATA_TAG:
+            return mooncake_v0.parse_aux_data(msg)
         if tag == CHUNK_READY_TAG:
-            chunk = ChunkReady.from_zmq_legacy(msg)
+            chunk = common_v0.parse_chunk_ready(msg)
             return None if chunk is None else Inbound(version=LEGACY_WIRE, body=chunk)
         if tag == STAGING_REQ_TAG:
-            return Inbound(version=LEGACY_WIRE, body=StagingReq.from_zmq_legacy(msg))
+            return Inbound(version=LEGACY_WIRE, body=common_v0.parse_staging_req(msg))
         if tag == ABORT_ACK_TAG:
             if not self.enable_deferred_decode_kv_release:
                 return None
-            ack = AbortAck.from_zmq_legacy(msg)
+            ack = common_v0.parse_abort_ack(msg)
             return None if ack is None else Inbound(version=LEGACY_WIRE, body=ack)
         status = self.parse_legacy_kv_status(msg)
         return None if status is None else Inbound(version=LEGACY_WIRE, body=status)
@@ -4351,12 +4347,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return register, export
 
     def build_receiver_registration_message(self) -> List[bytes]:
-        return encode_legacy_register(*self._registration())
+        return mooncake_v0.encode_register(*self._registration())
 
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         register, export = self._registration()
         if version.ver == 0:
-            return encode_legacy_register(register, export)
+            return mooncake_v0.encode_register(register, export)
         return self.wire_codec.encode(
             register, version=version, blobs=[encode_export(export)]
         )
@@ -4364,7 +4360,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_transfer_frames(self, *, version: WireVersion, **fields) -> List[bytes]:
         transfer, blobs = self._transfer(**fields)
         if version.ver == 0:
-            return encode_legacy_transfer(
+            return mooncake_v0.encode_transfer(
                 transfer, blobs, session_id=self.get_session_id()
             )
         return self.wire_codec.encode(transfer, version=version, blobs=blobs)
@@ -4429,7 +4425,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             is_dummy=is_dummy,
             device_kv_indices=device_kv_indices,
         )
-        return encode_legacy_transfer(transfer, blobs, session_id=self.get_session_id())
+        return mooncake_v0.encode_transfer(
+            transfer, blobs, session_id=self.get_session_id()
+        )
 
 
 class MooncakeKVSender(CommonKVSender):
