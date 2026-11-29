@@ -1143,7 +1143,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     continue
                 if msg[0] == b"STAGING_REQ":
                     if self.enable_staging:
-                        self._handle_staging_req(StagingReq.from_zmq(msg))
+                        self._handle_staging_req(StagingReq.from_zmq_legacy(msg))
                     continue
                 if self.handle_abort_ack_message(msg):
                     continue
@@ -3644,7 +3644,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if not msg or msg[0] != ABORT_TAG:
             return False
 
-        notification = AbortNotification.from_zmq(msg)
+        notification = AbortNotification.from_zmq_legacy(msg)
         if notification is None:
             return True
         room_to_be_aborted = notification.room
@@ -3700,7 +3700,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if waiting_req_bytes[0] == b"WATERMARK":
                     if self.enable_staging:
                         handle_watermark_msg(
-                            self._staging_ctx, Watermark.from_zmq(waiting_req_bytes)
+                            self._staging_ctx,
+                            Watermark.from_zmq_legacy(waiting_req_bytes),
                         )
                     continue
 
@@ -3708,7 +3709,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if waiting_req_bytes[0] == b"STAGING_RSP":
                     if self.enable_staging:
                         handle_staging_rsp(
-                            StagingRsp.from_zmq(waiting_req_bytes), self.transfer_infos
+                            StagingRsp.from_zmq_legacy(waiting_req_bytes),
+                            self.transfer_infos,
                         )
                     continue
 

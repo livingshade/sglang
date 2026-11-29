@@ -3833,7 +3833,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
             return False
-        notification = AbortNotification.from_zmq(msg)
+        notification = AbortNotification.from_zmq_legacy(msg)
         if notification is not None:
             self._on_abort_notification(notification)
         return True
@@ -3914,11 +3914,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if is_v1(tag):
             return self.decode_v1(msg)
         if tag == WATERMARK_TAG:
-            return Inbound(version=LEGACY_WIRE, body=Watermark.from_zmq(msg))
+            return Inbound(version=LEGACY_WIRE, body=Watermark.from_zmq_legacy(msg))
         if tag == STAGING_RSP_TAG:
-            return Inbound(version=LEGACY_WIRE, body=StagingRsp.from_zmq(msg))
+            return Inbound(version=LEGACY_WIRE, body=StagingRsp.from_zmq_legacy(msg))
         if tag == ABORT_TAG:
-            notification = AbortNotification.from_zmq(msg)
+            notification = AbortNotification.from_zmq_legacy(msg)
             if notification is None:
                 return None
             return Inbound(version=LEGACY_WIRE, body=notification)
@@ -3934,14 +3934,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if tag == AUX_DATA_TAG:
             return parse_legacy_aux_data(msg)
         if tag == CHUNK_READY_TAG:
-            chunk = ChunkReady.from_zmq(msg)
+            chunk = ChunkReady.from_zmq_legacy(msg)
             return None if chunk is None else Inbound(version=LEGACY_WIRE, body=chunk)
         if tag == STAGING_REQ_TAG:
-            return Inbound(version=LEGACY_WIRE, body=StagingReq.from_zmq(msg))
+            return Inbound(version=LEGACY_WIRE, body=StagingReq.from_zmq_legacy(msg))
         if tag == ABORT_ACK_TAG:
             if not self.enable_deferred_decode_kv_release:
                 return None
-            ack = AbortAck.from_zmq(msg)
+            ack = AbortAck.from_zmq_legacy(msg)
             return None if ack is None else Inbound(version=LEGACY_WIRE, body=ack)
         status = self.parse_legacy_kv_status(msg)
         return None if status is None else Inbound(version=LEGACY_WIRE, body=status)

@@ -2668,7 +2668,7 @@ class TestStagingWatermark(unittest.TestCase):
             bootstrap_infos=[bootstrap_info],
         )
         receiver._connect_to_bootstrap_server.return_value = (sock, threading.Lock())
-        receiver.encode_to_prefill.side_effect = lambda body: body.to_zmq()
+        receiver.encode_to_prefill.side_effect = lambda body: body.to_zmq_legacy()
         handler = object.__new__(DecodeStagingHandler)
         handler.staging_allocator = Mock()
         handler.staging_allocator.get_watermark.return_value = (3, 0)
@@ -3309,7 +3309,7 @@ class TestMooncakePPStaging(unittest.TestCase):
         receiver = SimpleNamespace(
             chunk_staging_infos=[],
             _connect_to_bootstrap_server=Mock(return_value=(sock, threading.Lock())),
-            encode_to_prefill=lambda body: body.to_zmq(),
+            encode_to_prefill=lambda body: body.to_zmq_legacy(),
         )
         allocator = SimpleNamespace(
             assign=Mock(return_value=(3, 128, 0)), total_size=1 << 20

@@ -144,7 +144,7 @@ class AbortNotification(_Message):
     generation: Optional[int] = None
 
     @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> Optional[AbortNotification]:
+    def from_zmq_legacy(cls, msg: List[bytes]) -> Optional[AbortNotification]:
         if len(msg) < 2:
             logger.warning("Malformed ABORT message: too few frames (%d)", len(msg))
             return None
@@ -178,7 +178,7 @@ class AbortNotification(_Message):
             generation=generation,
         )
 
-    def to_zmq(self) -> List[bytes]:
+    def to_zmq_legacy(self) -> List[bytes]:
         frames = [ABORT_TAG, str(self.room).encode("ascii")]
         if self.decode_ip is not None and self.decode_port is not None:
             frames.extend(
@@ -213,7 +213,7 @@ class AbortAck(_Message):
     generation: Optional[int] = None
 
     @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> Optional[AbortAck]:
+    def from_zmq_legacy(cls, msg: List[bytes]) -> Optional[AbortAck]:
         if len(msg) < 3:
             logger.warning("Incomplete ABORT_ACK received")
             return None
@@ -227,7 +227,7 @@ class AbortAck(_Message):
             logger.warning("Malformed ABORT_ACK received")
             return None
 
-    def to_zmq(self) -> List[bytes]:
+    def to_zmq_legacy(self) -> List[bytes]:
         frames = [
             ABORT_ACK_TAG,
             str(self.room).encode("ascii"),
@@ -252,7 +252,7 @@ class Bootstrap(_Message):
     host: str
     port: int
 
-    def to_zmq(self) -> List[bytes]:
+    def to_zmq_legacy(self) -> List[bytes]:
         return [
             BOOTSTRAP_TAG,
             str(self.room).encode("ascii"),
@@ -282,7 +282,7 @@ class ChunkReady(_Message):
     prefill_rank: Optional[int] = None
 
     @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> Optional[ChunkReady]:
+    def from_zmq_legacy(cls, msg: List[bytes]) -> Optional[ChunkReady]:
         try:
             room, chunk_idx, page_start, num_pages = (
                 int(part.decode("ascii")) for part in msg[1:5]
@@ -299,7 +299,7 @@ class ChunkReady(_Message):
             writer_id=writer_id,
         )
 
-    def to_zmq(self) -> List[bytes]:
+    def to_zmq_legacy(self) -> List[bytes]:
         return [
             CHUNK_READY_TAG,
             str(self.room).encode("ascii"),
@@ -322,7 +322,7 @@ class StagingReq(_Message):
     pp_rank: Optional[int] = None
 
     @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> StagingReq:
+    def from_zmq_legacy(cls, msg: List[bytes]) -> StagingReq:
         return cls(
             room=int(msg[1].decode("ascii")),
             chunk_idx=int(msg[2].decode("ascii")),
@@ -331,7 +331,7 @@ class StagingReq(_Message):
             pp_rank=int(msg[5].decode("ascii")) if len(msg) > 5 else None,
         )
 
-    def to_zmq(self) -> List[bytes]:
+    def to_zmq_legacy(self) -> List[bytes]:
         frames = [
             STAGING_REQ_TAG,
             str(self.room).encode("ascii"),
@@ -355,7 +355,7 @@ class StagingRsp(_Message):
     session_id: str
 
     @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> StagingRsp:
+    def from_zmq_legacy(cls, msg: List[bytes]) -> StagingRsp:
         return cls(
             room=int(msg[1].decode("ascii")),
             chunk_idx=int(msg[2].decode("ascii")),
@@ -365,7 +365,7 @@ class StagingRsp(_Message):
             session_id=msg[6].decode("ascii"),
         )
 
-    def to_zmq(self) -> List[bytes]:
+    def to_zmq_legacy(self) -> List[bytes]:
         return [
             STAGING_RSP_TAG,
             str(self.room).encode("ascii"),
@@ -385,14 +385,14 @@ class Watermark(_Message):
     session_id: str
 
     @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> Watermark:
+    def from_zmq_legacy(cls, msg: List[bytes]) -> Watermark:
         return cls(
             round=int(msg[1].decode("ascii")),
             tail=int(msg[2].decode("ascii")),
             session_id=msg[3].decode("ascii") if len(msg) > 3 else "",
         )
 
-    def to_zmq(self) -> List[bytes]:
+    def to_zmq_legacy(self) -> List[bytes]:
         return [
             WATERMARK_TAG,
             str(self.round).encode("ascii"),

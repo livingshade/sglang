@@ -803,7 +803,7 @@ class CommonKVManager(BaseKVManager):
     def encode_shared(self, body, *, version: WireVersion) -> List[bytes]:
         """A shared message whose legacy frames are the same on every backend."""
         if version.ver == 0:
-            return body.to_zmq()
+            return body.to_zmq_legacy()
         return self.wire_codec.encode(self._v1_body(body), version=version)
 
     def _v1_body(self, body):
@@ -1187,7 +1187,7 @@ class CommonKVManager(BaseKVManager):
     def handle_chunk_ready(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != CHUNK_READY_TAG:
             return False
-        chunk = ChunkReady.from_zmq(msg)
+        chunk = ChunkReady.from_zmq_legacy(msg)
         if chunk is not None:
             self.on_chunk_ready(chunk)
         return True
@@ -1357,7 +1357,7 @@ class CommonKVManager(BaseKVManager):
             return False
         if not self.enable_deferred_decode_kv_release:
             return True
-        ack = AbortAck.from_zmq(msg)
+        ack = AbortAck.from_zmq_legacy(msg)
         if ack is not None:
             self.on_abort_ack(ack)
         return True

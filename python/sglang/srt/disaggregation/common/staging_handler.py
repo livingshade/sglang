@@ -1145,7 +1145,7 @@ def prefetch_staging_reqs(
                     pp_rank=requester_pp_rank,
                 )
                 prefetch_sockets[ep].send_multipart(
-                    request.to_zmq()
+                    request.to_zmq_legacy()
                     if encode_request is None
                     else encode_request(
                         request, host=tinfo.endpoint, port=tinfo.dst_port

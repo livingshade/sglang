@@ -174,7 +174,7 @@ class DeferredAbortNotificationScenarios:
             self.decode_ip,
             self.decode_port,
             ABORT_GENERATION,
-        ).to_zmq()
+        ).to_zmq_legacy()
 
     def test_deferred_ack_follows_room_status_and_outstanding_transfers(self):
         target = AckTarget(
@@ -255,7 +255,9 @@ class TestCommonAbortAckDispatch(CustomTestCase):
         mgr = _make_manager()
         generation = mgr.register_deferred_abort_room(103)
 
-        claimed = mgr.handle_abort_ack_message(AbortAck(103, 4, generation).to_zmq())
+        claimed = mgr.handle_abort_ack_message(
+            AbortAck(103, 4, generation).to_zmq_legacy()
+        )
 
         self.assertTrue(claimed)
         self.assertEqual(mgr._deferred_abort_ack_tracker[103].prefill_ranks, {4})
@@ -297,7 +299,7 @@ class TestCommonAbortAckDispatch(CustomTestCase):
                 sent.append(
                     (
                         room in mgr._deferred_abort_ack_tracker,
-                        AbortNotification.from_zmq(frames),
+                        AbortNotification.from_zmq_legacy(frames),
                     )
                 )
 

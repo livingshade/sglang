@@ -877,7 +877,7 @@ class MoriKVManager(CommonKVManager):
 
     def _handle_abort_message(self, msg: List[bytes]) -> None:
         """Handle ABORT and defer its ACK until this rank's writes drain."""
-        notification = AbortNotification.from_zmq(msg)
+        notification = AbortNotification.from_zmq_legacy(msg)
         if notification is None:
             return
         bootstrap_room = notification.room

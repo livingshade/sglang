@@ -59,7 +59,7 @@ def _manager(enabled: bool = True) -> MoriKVManager:
 
 
 def _abort_message(room: int = 11) -> list[bytes]:
-    return AbortNotification(room, "10.0.0.3", 6000, ABORT_GENERATION).to_zmq()
+    return AbortNotification(room, "10.0.0.3", 6000, ABORT_GENERATION).to_zmq_legacy()
 
 
 def _chunk(room: int = 11) -> TransferKVChunk:
