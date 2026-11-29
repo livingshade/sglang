@@ -1003,6 +1003,7 @@ class CommonKVManager(BaseKVManager):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == BOOTSTRAP_TAG:
+            self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
             self._notify_bootstrap(
                 room, self.deferred_bootstrap.register(room, endpoint)
             )

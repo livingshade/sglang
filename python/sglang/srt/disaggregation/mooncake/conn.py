@@ -191,6 +191,11 @@ class TransferInfo:
             dst_kv_indices = np.array([], dtype=np.int32)
             dst_state_indices = []
         else:
+            if transfer.kv_indices is None or transfer.aux_index is None:
+                raise WireError(
+                    f"TRANSFER for bootstrap_room {transfer.room} is not dummy "
+                    "but has no KV indices or aux index"
+                )
             dst_kv_indices = inbound.int32s(transfer.kv_indices)
             dst_state_indices = [
                 inbound.int32s(ref).tolist() for ref in transfer.state_indices
@@ -4008,6 +4013,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 failure_reason=reason,
             )
             return
+        info = TransferInfo.from_message(inbound, session_id=mooncake_session_id)
         required_dst_info_num = transfer.required_dst_info_num
         if self.kv_shard_state_peer_only:
             self._reject_decode_without_fan_in(
@@ -4016,9 +4022,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if room not in self.transfer_infos:
             self.transfer_infos[room] = {}
 
-        self.transfer_infos[room][mooncake_session_id] = TransferInfo.from_message(
-            inbound, session_id=mooncake_session_id
-        )
+        self.transfer_infos[room][mooncake_session_id] = info
         # NOTE: after bootstrapping we can mark the req as waiting for input
         if len(self.transfer_infos[room]) == required_dst_info_num:
             self.resolve_kv_replica_factor(self.transfer_infos[room])

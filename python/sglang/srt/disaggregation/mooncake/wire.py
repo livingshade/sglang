@@ -58,7 +58,10 @@ def encode_export(export: MooncakeExport) -> bytes:
 def decode_export(buf: bytes) -> MooncakeExport:
     # One export layout so far: Trans Version 1's, which a legacy REGISTER is
     # also repacked into.
-    return _export_decoder.decode(buf)
+    try:
+        return _export_decoder.decode(buf)
+    except msgspec.DecodeError as e:
+        raise WireError(f"REGISTER export does not decode: {e}") from e
 
 
 def _pack_u64s(values: Sequence[int]) -> bytes:

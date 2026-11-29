@@ -19,6 +19,7 @@ from sglang.srt.disaggregation.common.messages import (
     KvStatus,
     StagingReq,
     StagingRsp,
+    Transfer,
     Watermark,
     WireVersion,
 )
@@ -3207,6 +3208,35 @@ class TestMooncakeWireV1(CustomTestCase):
                 self.assertIsNone(
                     manager._parse_prefill_inbound([bytes(frame0), *frames[1:]])
                 )
+
+    def test_prefill_control_loop_survives_v1_bodies_with_bad_blobs(self):
+        """A v1 REGISTER whose export does not decode, or a non-dummy TRANSFER
+        without KV indices, passes header and body decoding; handling it must
+        drop the message, not end prefill's control thread."""
+        manager = self._manager()
+        manager._peer_sessions = {("10.0.0.2", 7000): "s"}
+        manager.transfer_infos = {}
+        manager._stopped = False
+        register = manager.build_registration_frames(version=self.V1)
+        # 0xC1 is never valid MessagePack.
+        bad_register = [register[0], b"\xc1"]
+        bad_transfer = manager.wire_codec.encode(
+            Transfer(room=1, host="10.0.0.2", port=7000, required_dst_info_num=1),
+            version=self.V1,
+        )
+        queue = [bad_register, bad_transfer]
+
+        def recv():
+            if not queue:
+                manager._stopped = True
+                return None
+            return queue.pop(0)
+
+        manager._serve_control_messages(
+            recv, manager._parse_prefill_inbound, manager._on_prefill_inbound
+        )
+        self.assertEqual(queue, [])
+        self.assertEqual(manager.transfer_infos, {})
 
     def test_prefill_answers_each_decode_rank_in_its_version(self):
         manager = self._manager()
